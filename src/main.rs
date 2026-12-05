@@ -15,6 +15,7 @@ mod desktop_scene;
 mod diagnostics;
 mod display;
 mod doctor;
+mod drag_locomotion;
 mod hotkey;
 mod ipc;
 #[cfg(target_os = "linux")]
@@ -154,8 +155,8 @@ pub struct RunOptions {
     #[arg(long, default_value = "12", value_parser = parse_font_size)]
     font_size: f32,
     /// Scale only the familiar's artwork, without shrinking the bubble or its text.
-    #[arg(long, default_value = "0.5", value_parser = parse_sprite_scale)]
-    sprite_scale: f32,
+    #[arg(long, default_value_t = protocol::DEFAULT_SPRITE_SCALE, value_parser = parse_sprite_scale)]
+    sprite_scale: f64,
     /// Initial expression. Success, failure, and waving play once, then return to idle.
     #[arg(long, value_enum, default_value = "idle")]
     animation: Animation,
@@ -183,6 +184,13 @@ pub struct RunOptions {
     /// Close automatically after this many seconds, for a bounded graphical smoke test.
     #[arg(long, value_parser = parse_seconds)]
     exit_after: Option<Duration>,
+}
+
+impl RunOptions {
+    /// Keep exact settings values until the rendering boundary.
+    fn render_sprite_scale(&self) -> f32 {
+        self.sprite_scale as f32
+    }
 }
 
 #[derive(Args)]
@@ -247,7 +255,7 @@ struct SettingsOptions {
     familiar: Vec<String>,
     /// Sprite-only scale, 0.25–2; independent of bubble text size.
     #[arg(long, value_parser = parse_sprite_scale)]
-    sprite_scale: Option<f32>,
+    sprite_scale: Option<f64>,
     /// Bubble font size, 8–32 logical canvas units.
     #[arg(long, value_parser = parse_font_size)]
     font_size: Option<f32>,
@@ -260,7 +268,7 @@ impl SettingsOptions {
     fn request(self) -> Result<serde_json::Value> {
         protocol::validate_ids(&self.familiar)?;
         let patch = protocol::SettingsPatch {
-            sprite_scale: self.sprite_scale.map(f64::from),
+            sprite_scale: self.sprite_scale,
             font_size: self.font_size.map(f64::from),
             bubble_duration: self.bubble_duration.map(|value| value.as_secs_f64()),
         };
@@ -428,8 +436,8 @@ fn parse_font_size(value: &str) -> Result<f32, String> {
     }
 }
 
-fn parse_sprite_scale(value: &str) -> Result<f32, String> {
-    let scale: f32 = value
+fn parse_sprite_scale(value: &str) -> Result<f64, String> {
+    let scale: f64 = value
         .parse()
         .map_err(|_| "expected a sprite scale".to_owned())?;
     if scale.is_finite() && (0.25..=2.0).contains(&scale) {
@@ -886,7 +894,11 @@ mod tests {
         assert_eq!(options.animation, Animation::Idle);
         assert_eq!(options.scale, 1.5);
         assert_eq!(options.font_size, 12.0);
-        assert_eq!(options.sprite_scale, 0.5);
+        assert_eq!(options.sprite_scale, 0.7);
+        assert_eq!(
+            options.sprite_scale,
+            protocol::FamiliarSettings::default().sprite_scale
+        );
         assert_eq!(options.move_speed, 360.0);
         assert_eq!(options.bubble_duration, Duration::from_secs(5));
         assert!(!options.always_bubble);
@@ -897,6 +909,39 @@ mod tests {
             Cli::try_parse_from(["numen", "run", "--demo", "--opaque", "--exit-after", "0.5"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn sprite_scale_cli_preserves_exact_presets_and_custom_values() {
+        for value in ["0.25", "0.5", "0.7", "0.7000000000000001", "2"] {
+            let expected: f64 = value.parse().unwrap();
+            let Some(Command::Run(options)) =
+                Cli::try_parse_from(["numen", "run", "--sprite-scale", value])
+                    .unwrap()
+                    .command
+            else {
+                panic!("expected run");
+            };
+            assert_eq!(options.sprite_scale, expected);
+            assert_eq!(options.render_sprite_scale(), expected as f32);
+            let Some(Command::Settings(options)) = Cli::try_parse_from([
+                "numen",
+                "settings",
+                "--familiar",
+                "main",
+                "--sprite-scale",
+                value,
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!("expected settings");
+            };
+            assert_eq!(
+                options.request().unwrap()["patch"]["sprite_scale"],
+                expected
+            );
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub const MAX_LINE: usize = 8 * 1024;
 pub const MAX_SOURCES: usize = 16;
 pub const MAX_ACTIVITIES: usize = 32;
 pub const MAX_FAMILIARS: usize = 16;
+pub const DEFAULT_SPRITE_SCALE: f64 = 0.7;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct FamiliarSettings {
@@ -17,7 +18,7 @@ pub struct FamiliarSettings {
 impl Default for FamiliarSettings {
     fn default() -> Self {
         Self {
-            sprite_scale: 0.5,
+            sprite_scale: DEFAULT_SPRITE_SCALE,
             font_size: 12.0,
             bubble_duration: 5.0,
         }
@@ -639,7 +640,11 @@ mod tests {
                 .is_err()
             );
         }
-        FamiliarSettings::default().validate().unwrap();
+        let defaults = FamiliarSettings::default();
+        assert_eq!(defaults.sprite_scale, 0.7);
+        assert_eq!(defaults.font_size, 12.0);
+        assert_eq!(defaults.bubble_duration, 5.0);
+        defaults.validate().unwrap();
         FamiliarSettings {
             sprite_scale: 2.0,
             font_size: 8.0,

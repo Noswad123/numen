@@ -627,7 +627,7 @@ fn headless_discovery_reports_live_targets_but_no_lifecycle_capabilities() {
     assert_eq!(
         familiars,
         json!({"familiars":[{"id":"main","preset":preset,"attachment":attachment,
-            "available":true,"capabilities":[],"settings":{"sprite_scale":0.5,"font_size":12.0,"bubble_duration":5.0}}],"offset":0,"total":1,"next_offset":null})
+            "available":true,"capabilities":[],"settings":{"sprite_scale":0.7,"font_size":12.0,"bubble_duration":5.0}}],"offset":0,"total":1,"next_offset":null})
     );
     assert_eq!(
         control(&socket, &["familiars", "--offset", "1"]),

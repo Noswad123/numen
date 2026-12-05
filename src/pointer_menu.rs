@@ -121,9 +121,6 @@ struct Page {
 enum RowTarget {
     Entry(usize),
     Back,
-    Previous,
-    Next,
-    Dismiss,
 }
 
 pub(crate) struct Model {
@@ -131,6 +128,7 @@ pub(crate) struct Model {
     viewport: (u32, u32),
     hover: Option<usize>,
     pressed: Option<usize>,
+    scroll_delta: f64,
 }
 
 impl Model {
@@ -143,6 +141,7 @@ impl Model {
             viewport: SIZE,
             hover: None,
             pressed: None,
+            scroll_delta: 0.0,
         }
     }
 
@@ -191,6 +190,7 @@ impl Model {
 
     /// Call on compositor configure before dispatching input or painting.
     pub fn configure(&mut self, size: (u32, u32)) -> bool {
+        self.scroll_delta = 0.0;
         let size = (size.0.min(SIZE.0), size.1.min(SIZE.1));
         if size == self.viewport {
             return false;
@@ -215,7 +215,9 @@ impl Model {
     }
 
     fn capacity(&self) -> usize {
-        if self.viewport.0 < 96 || self.viewport.1 < 2 * PAD + 4 * ROW {
+        // The root must also fit content plus Back before offering submenus;
+        // otherwise a one-row root could enter an entirely unusable child.
+        if self.viewport.0 < 96 || self.viewport.1 < 2 * PAD + 2 * ROW {
             return 0;
         }
         ((self.viewport.1 - 2 * PAD) / ROW).min(11) as usize
@@ -227,19 +229,44 @@ impl Model {
             return Vec::new();
         }
         let page = self.pages.last().unwrap();
-        let paged = page.entries.len() > 8 || page.entries.len() + 1 > capacity;
-        let count = if paged { capacity - 3 } else { capacity - 1 }.min(8);
+        let count = capacity - usize::from(self.pages.len() > 1);
         let end = (page.offset + count).min(page.entries.len());
         let mut rows: Vec<_> = (page.offset..end).map(RowTarget::Entry).collect();
-        rows.push(if self.pages.len() == 1 {
-            RowTarget::Dismiss
-        } else {
-            RowTarget::Back
-        });
-        if paged {
-            rows.extend([RowTarget::Previous, RowTarget::Next]);
+        if self.pages.len() > 1 {
+            rows.push(RowTarget::Back);
         }
         rows
+    }
+
+    /// Vertical logical pixels, positive toward later entries.
+    pub fn scroll(&mut self, delta: f64) -> bool {
+        if !delta.is_finite() || delta == 0.0 {
+            return false;
+        }
+        let count = self
+            .capacity()
+            .saturating_sub(usize::from(self.pages.len() > 1));
+        let page = self.pages.last_mut().unwrap();
+        let max = page.entries.len().saturating_sub(count);
+        if count == 0 || max == 0 {
+            self.scroll_delta = 0.0;
+            return false;
+        }
+        // Bound before adding, including huge finite input, so excess motion at
+        // either edge cannot delay a subsequent scroll in the other direction.
+        self.scroll_delta = (self.scroll_delta + delta).clamp(
+            -(page.offset as f64) * f64::from(ROW),
+            (max - page.offset) as f64 * f64::from(ROW),
+        );
+        let steps = (self.scroll_delta / f64::from(ROW)).trunc();
+        if steps == 0.0 {
+            return false;
+        }
+        page.offset = (page.offset as f64 + steps) as usize;
+        self.scroll_delta -= steps * f64::from(ROW);
+        self.hover = None;
+        self.pressed = None;
+        true
     }
 
     fn row(&self, target: RowTarget) -> (&str, bool, bool, bool) {
@@ -257,14 +284,6 @@ impl Model {
                 Entry::Separator => ("", false, false, false),
             },
             RowTarget::Back => ("Back", true, false, false),
-            RowTarget::Dismiss => ("Dismiss", true, false, false),
-            RowTarget::Previous => ("Previous", page.offset > 0, false, false),
-            RowTarget::Next => (
-                "Next",
-                page.offset + self.capacity().saturating_sub(3).min(8) < page.entries.len(),
-                false,
-                false,
-            ),
         }
     }
 
@@ -308,14 +327,10 @@ impl Model {
             return MenuResult::None;
         };
         let target = self.visible()[index];
-        let step = self.capacity().saturating_sub(3).min(8);
         match target {
-            RowTarget::Dismiss => return MenuResult::Dismiss,
             RowTarget::Back => {
                 self.pages.pop();
             }
-            RowTarget::Previous => self.pages.last_mut().unwrap().offset -= step,
-            RowTarget::Next => self.pages.last_mut().unwrap().offset += step,
             RowTarget::Entry(index) => match &self.pages.last().unwrap().entries[index] {
                 Entry::Item {
                     action: Some(action),
@@ -330,6 +345,7 @@ impl Model {
             },
         }
         self.hover = None;
+        self.scroll_delta = 0.0;
         MenuResult::Changed
     }
 
@@ -458,6 +474,41 @@ impl Model {
                 );
             }
         }
+        // Overflow is uncommon at the root, but long chat lists and constrained
+        // outputs must advertise that more actions are available by scrolling.
+        let capacity = self.capacity();
+        let count = capacity.saturating_sub(usize::from(self.pages.len() > 1));
+        let page = self.pages.last().unwrap();
+        if count > 0 && page.entries.len() > count {
+            let track_top = panel.1 + 2;
+            let track_height = count as u32 * ROW - 4;
+            let thumb_height = (track_height * count as u32 / page.entries.len() as u32).max(4);
+            let thumb_top = track_top
+                + (track_height - thumb_height) * page.offset as u32
+                    / (page.entries.len() - count) as u32;
+            fill(
+                &mut pixels,
+                pw,
+                project((
+                    panel.2 - 4,
+                    track_top,
+                    panel.2 - 2,
+                    track_top + track_height,
+                )),
+                [55, 68, 89, 255],
+            );
+            fill(
+                &mut pixels,
+                pw,
+                project((
+                    panel.2 - 4,
+                    thumb_top,
+                    panel.2 - 2,
+                    thumb_top + thumb_height,
+                )),
+                [140, 195, 236, 255],
+            );
+        }
         pixels
     }
 }
@@ -552,12 +603,9 @@ mod tests {
             if let Some(position) = lookup(model) {
                 return position;
             }
-            let next = model
-                .visible_position_for_navigation("Next")
-                .expect("target not reachable");
-            assert_eq!(click_position(model, next), MenuResult::Changed);
+            assert!(model.scroll(30.0), "target not reachable");
         }
-        panic!("paging did not terminate")
+        panic!("scrolling did not terminate")
     }
 
     fn open_submenu(model: &mut Model, label: &str) {
@@ -581,6 +629,149 @@ mod tests {
             incarnation: index as u64 + 1,
             summary: Some("Same title".into()),
         }
+    }
+
+    fn assert_available(entries: &[Entry]) {
+        assert!(!matches!(entries.first(), Some(Entry::Separator)));
+        assert!(!matches!(entries.last(), Some(Entry::Separator)));
+        assert!(
+            !entries
+                .windows(2)
+                .any(|pair| matches!(pair, [Entry::Separator, Entry::Separator]))
+        );
+        for entry in entries {
+            match entry {
+                Entry::Item {
+                    enabled, action, ..
+                } => assert!(*enabled && action.is_some()),
+                Entry::Submenu { entries, .. } => {
+                    assert!(!entries.is_empty());
+                    assert_available(entries);
+                }
+                Entry::Separator => {}
+            }
+        }
+    }
+
+    #[test]
+    fn typical_linux_root_is_directly_visible_without_navigation_rows() {
+        let mut model = Model::new(Context {
+            corner_navigation: true,
+            open_familiar: Some(true),
+            attachments: Some(AttachmentContext {
+                current: None,
+                available: true,
+                choices: vec![choice(0)],
+            }),
+            ..context()
+        });
+        assert!(model.pages[0].entries.len() <= 11);
+        assert_eq!(
+            model.visible(),
+            (0..model.pages[0].entries.len())
+                .map(RowTarget::Entry)
+                .collect::<Vec<_>>()
+        );
+        assert!(!model.scroll(30.0));
+        for label in ["Previous", "Next", "Dismiss", "Back"] {
+            assert_eq!(model.visible_position_for_navigation(label), None);
+        }
+        open_submenu(&mut model, "Settings");
+        let labels: Vec<_> = model
+            .pages
+            .last()
+            .unwrap()
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                if let Entry::Submenu { label, .. } = entry {
+                    Some(label.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            crate::menu::SETTINGS
+                .iter()
+                .map(|(_, label, _)| *label)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn scrolling_accumulates_clamps_cancels_presses_and_resets() {
+        let mut model = model();
+        model.configure((180, 98));
+        let position = (40.0, 19.0);
+        model.pointer_motion(position);
+        model.pointer_press(LEFT, position);
+        for delta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0] {
+            assert!(!model.scroll(delta));
+        }
+        for _ in 0..119 {
+            assert!(!model.scroll(0.25));
+        }
+        assert_eq!(model.pages[0].offset, 0);
+        assert!(model.scroll(0.25));
+        assert_eq!(model.pages[0].offset, 1);
+        assert_eq!(model.hover, None);
+        assert_eq!(model.pointer_release(LEFT, position), MenuResult::None);
+        assert!(model.scroll(f64::MAX));
+        assert_eq!(
+            model.pages[0].offset,
+            model.pages[0].entries.len() - model.capacity()
+        );
+        assert!(!model.scroll(f64::MAX));
+        assert!(model.scroll(-30.0));
+        assert!(model.scroll(-f64::MAX));
+        assert_eq!(model.pages[0].offset, 0);
+        assert!(!model.scroll(-f64::MAX));
+        assert!(model.scroll(30.0));
+        assert!(!model.scroll(29.0));
+        assert!(!model.configure((180, 98)));
+        assert!(!model.scroll(1.0));
+        model.configure(SIZE);
+        assert!(!model.scroll(29.0));
+        open_submenu(&mut model, "Settings");
+        assert_eq!(model.scroll_delta, 0.0);
+        open_submenu(&mut model, crate::menu::SETTINGS[0].1);
+        model.scroll_delta = 29.0;
+        let back = model.visible_position_for_navigation("Back").unwrap();
+        assert_eq!(click_position(&mut model, back), MenuResult::Changed);
+        assert_eq!(model.scroll_delta, 0.0);
+    }
+
+    #[test]
+    fn tiny_outputs_are_inert_until_content_and_back_fit() {
+        let mut model = model();
+        for height in [38, 67] {
+            model.configure((180, height));
+            assert!(model.visible().is_empty());
+            assert!(!model.scroll(f64::MAX));
+            assert_eq!(click(&mut model, 0), MenuResult::None);
+            assert_eq!(model.pages.len(), 1);
+        }
+        model.configure((180, 68));
+        open_submenu(&mut model, "Settings");
+        assert!(model.visible_position_for_navigation("Back").is_some());
+        let back = model.visible_position_for_navigation("Back").unwrap();
+        assert_eq!(click_position(&mut model, back), MenuResult::Changed);
+        model.configure(SIZE);
+        open_submenu(&mut model, "Settings");
+        for size in [(0, 0), (95, 338), (320, 37), (320, 67)] {
+            model.configure(size);
+            assert!(model.visible().is_empty());
+            assert!(!model.scroll(f64::MAX));
+            assert_eq!(click(&mut model, 0), MenuResult::None);
+            assert_eq!(model.pages.last().unwrap().offset, 0);
+            assert_eq!(model.scroll_delta, 0.0);
+            assert_eq!(model.size(), SIZE);
+        }
+        model.configure((u32::MAX, u32::MAX));
+        assert_eq!(model.viewport, SIZE);
+        assert!(!model.visible().is_empty());
     }
 
     #[test]
@@ -614,6 +805,7 @@ mod tests {
                             open_familiar: capacity,
                         };
                         let model = Model::new(make_context());
+                        assert_available(&model.pages[0].entries);
                         assert_eq!(
                             model.pages[0].entries,
                             context_menu::entries(make_context())
@@ -650,43 +842,42 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(
-                actions,
-                [
-                    Action::RevealStatus,
-                    Action::CopySessionId,
-                    Action::OpenChat,
-                    Action::GoToMouse,
-                    Action::GoToCorner,
-                    Action::SetPaused(true),
-                    Action::OpenFamiliar,
-                    Action::CloseFamiliar,
-                    Action::QuitNumen,
-                ]
-            );
-            for (row, action, enabled) in [
-                (3, Action::GoToMouse, navigation),
-                (4, Action::GoToCorner, corner_navigation),
+            let mut expected = vec![Action::RevealStatus];
+            if navigation {
+                expected.push(Action::GoToMouse);
+            }
+            if corner_navigation {
+                expected.push(Action::GoToCorner);
+            }
+            expected.extend([
+                Action::SetPaused(true),
+                Action::OpenFamiliar,
+                Action::CloseFamiliar,
+                Action::QuitNumen,
+            ]);
+            assert_eq!(actions, expected);
+            for (action, enabled) in [
+                (Action::GoToMouse, navigation),
+                (Action::GoToCorner, corner_navigation),
             ] {
                 assert_eq!(
                     linux_model.visible_position_for_action(action).is_some(),
                     enabled
                 );
-                assert_eq!(
-                    click(&mut linux_model, row),
-                    if enabled {
+                if enabled {
+                    let position = linux_model.visible_position_for_action(action).unwrap();
+                    assert_eq!(
+                        click_position(&mut linux_model, position),
                         MenuResult::Action(action)
-                    } else {
-                        MenuResult::None
-                    }
-                );
+                    );
+                }
             }
             assert_eq!(linux_model.pages[0].entries, macos_catalog);
         }
     }
 
     #[test]
-    fn paginated_root_reaches_every_enabled_entry_and_preserves_separators() {
+    fn scrolling_root_reaches_every_enabled_entry_and_preserves_separators() {
         for size in [SIZE, (180, 158)] {
             for enabled in [false, true] {
                 for capacity in [None, Some(false), Some(true)] {
@@ -711,6 +902,9 @@ mod tests {
                             let RowTarget::Entry(index) = target else {
                                 continue;
                             };
+                            if visited.contains(&index) {
+                                continue;
+                            }
                             visited.push(index);
                             match &expected[index] {
                                 Entry::Item {
@@ -753,15 +947,15 @@ mod tests {
                                 _ => panic!("unexpected root entry"),
                             }
                         }
-                        let Some(next) = model.visible_position_for_navigation("Next") else {
+                        if !model.scroll(model.capacity() as f64 * f64::from(ROW)) {
                             break;
-                        };
-                        assert_eq!(click_position(&mut model, next), MenuResult::Changed);
+                        }
                     }
                     assert_eq!(visited, (0..expected.len()).collect::<Vec<_>>());
                     assert_eq!(model.pages[0].entries, expected);
-                    let dismiss = model.visible_position_for_navigation("Dismiss").unwrap();
-                    assert_eq!(click_position(&mut model, dismiss), MenuResult::Dismiss);
+                    for label in ["Previous", "Next", "Dismiss", "Back"] {
+                        assert_eq!(model.visible_position_for_navigation(label), None);
+                    }
                 }
             }
         }
@@ -815,17 +1009,17 @@ mod tests {
     }
 
     fn visit(model: &mut Model, indices: &mut Vec<usize>) {
+        let mut visited = Vec::new();
         loop {
             let rows = model.visible();
             assert!(rows.len() <= 11);
-            assert!(
-                rows.iter()
-                    .filter(|row| matches!(row, RowTarget::Entry(_)))
-                    .count()
-                    <= 8
-            );
+            assert!(rows.len() <= model.capacity());
             for (row, target) in rows.iter().enumerate() {
                 if let RowTarget::Entry(index) = *target {
+                    if visited.contains(&index) {
+                        continue;
+                    }
+                    visited.push(index);
                     match &model.pages.last().unwrap().entries[index] {
                         Entry::Submenu { .. } => {
                             assert_eq!(click(model, row), MenuResult::Changed);
@@ -846,12 +1040,11 @@ mod tests {
                     }
                 }
             }
-            if let Some(row) = rows
+            let count = rows
                 .iter()
-                .position(|target| *target == RowTarget::Next && model.row(*target).1)
-            {
-                assert_eq!(click(model, row), MenuResult::Changed);
-            } else {
+                .filter(|row| matches!(row, RowTarget::Entry(_)))
+                .count();
+            if !model.scroll(count as f64 * f64::from(ROW)) {
                 let back = rows
                     .iter()
                     .position(|target| *target == RowTarget::Back)
@@ -863,8 +1056,8 @@ mod tests {
     }
 
     #[test]
-    fn all_512_original_indices_are_reachable_with_bounded_pages() {
-        for size in [SIZE, (180, 158)] {
+    fn all_512_original_indices_are_reachable_with_bounded_scrolling() {
+        for size in [SIZE, (180, 158), (96, 68)] {
             let mut model = Model::new(Context {
                 attachments: Some(AttachmentContext {
                     current: None,
@@ -927,24 +1120,20 @@ mod tests {
         });
         open_submenu(&mut model, "Settings");
         for entry in &model.pages.last().unwrap().entries {
-            let Entry::Submenu { entries, .. } = entry else {
+            let Entry::Submenu { label, entries } = entry else {
                 panic!()
             };
-            assert_eq!(entries.len(), 5);
-            assert!(
-                entries[..4]
-                    .iter()
-                    .all(|entry| matches!(entry, Entry::Item { checked: false, .. }))
-            );
-            assert!(matches!(
-                entries[4],
+            assert!(label.contains(" \u{2014} Custom ("));
+            assert_eq!(entries.len(), 4);
+            assert!(entries.iter().all(|entry| matches!(
+                entry,
                 Entry::Item {
-                    checked: true,
-                    enabled: false,
-                    action: None,
+                    checked: false,
+                    enabled: true,
+                    action: Some(_),
                     ..
                 }
-            ));
+            )));
         }
     }
 

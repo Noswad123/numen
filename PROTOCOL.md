@@ -130,7 +130,7 @@ Additive v1 request: `familiar.settings {ids, patch}`. Both fields are required/
 
 | Field | Inclusive bounds | Default | Units |
 | --- | --- | --- | --- |
-| `sprite_scale` | 0.25–2 | 0.5 | Character-only multiplier |
+| `sprite_scale` | 0.25–2 | 0.7 | Character-only multiplier |
 | `font_size` | 8–32 | 12 | Logical canvas units |
 | `bubble_duration` | 0.25–30 | 5 | Seconds |
 
@@ -339,7 +339,7 @@ Display typography is a local GUI concern, adjustable through familiar settings 
 
 The default face is installed SauceCodePro Nerd Font Regular, discovered through `fontdb` system/user directories, with embedded OFL Source Code Pro Regular as fallback if the default is unavailable. No Kitty configuration is parsed at runtime. Explicit `run --font-family NAME` (exact Normal/Regular face) or `--font-file PATH` (face/index 0) errors on missing/invalid selection; they conflict. `--font-size` is finite 8–32, default 12 logical units scaled with the scene/display. Unicode/Nerd icon coverage depends on the face; missing glyphs use its U+FFFD, then `?`, then `.notdef`. No full script shaping, color emoji or fallback-font chain exists. See [font selection and limits](assets/fonts/README.md).
 
-`run --sprite-scale` is also local presentation configuration: finite 0.25–2, default 0.5, independent of bubble/text. The native window starts at 96 × 104 logical units, expands to 384 × 248 while revealed, and shrinks back with no hidden full-bubble input area. Native atlas cells remain 192 × 208; `--sprite-scale 1` gives 192 × 208 hidden or 384 × 352 revealed. Geometry preserves the sprite anchor where possible, clamps expansion to current monitor bounds, and restores the saved hidden position unless an explicit left-drag commits a new location; unsupported positioning is best-effort. `--scale` remains the whole-scene multiplier, default 1.5, including the font; text is rasterized at font size times actual physical scene scale. None of these options changes wire fields, source metadata, selection or payload limits.
+`run --sprite-scale` is also local presentation configuration: finite 0.25–2, default 0.7, independent of bubble/text. The native window starts at 135 × 146 logical units, expands to 384 × 290 while revealed, and shrinks back with no hidden full-bubble input area. Small (`--sprite-scale 0.5`) retains 96 × 104 hidden / 384 × 248 revealed geometry. Saved values and explicit CLI overrides throughout 0.25–2 remain valid without preference migration. Native atlas cells remain 192 × 208; `--sprite-scale 1` gives 192 × 208 hidden or 384 × 352 revealed. Geometry preserves the sprite anchor where possible, clamps expansion to current monitor bounds, and restores the saved hidden position unless an explicit left-drag commits a new location; unsupported positioning is best-effort. `--scale` remains the whole-scene multiplier, default 1.5, including the font; text is rasterized at font size times actual physical scene scale. None of these options changes wire fields, source metadata, selection or payload limits.
 
 Bubble-capable GUIs load fonts once at initialization even while initially hidden. `--no-bubble` skips font lookup/loading even for an unusable family/file (CLI validation still applies), but does not redact metadata. `listen`, `publish`, `status`, `focus`, `bubbles`, `check-assets`, and `font-license` never initialize fonts; `font-license` prints the full embedded SIL OFL 1.1 text without a GUI.
 

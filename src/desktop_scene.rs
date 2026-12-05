@@ -12,7 +12,8 @@ use crate::{
     assets::{Character, SpriteAtlas},
     bubble::{self, Renderer},
     display::LiveDisplay,
-    motion::Facing,
+    drag_locomotion::DragLocomotion,
+    motion::{Facing, Point},
     protocol::FamiliarSettings,
     sprite::{initial_facing, selected_facing},
     typography::Typeface,
@@ -47,6 +48,7 @@ pub(crate) struct FamiliarScene {
     last_tick: Instant,
     next_demo: Instant,
     corner_return: Option<CornerReturn>,
+    drag: DragLocomotion,
 }
 
 impl FamiliarScene {
@@ -80,7 +82,7 @@ impl FamiliarScene {
                 .position(|&a| a == options.animation)
                 .unwrap_or(0),
             renderer: Renderer::new(typeface, options.font_size)
-                .with_sprite_scale(options.sprite_scale),
+                .with_sprite_scale(options.render_sprite_scale()),
             visible: visibility.visible(now),
             options,
             atlas,
@@ -92,6 +94,7 @@ impl FamiliarScene {
             last_tick: now,
             next_demo: now + DEMO_INTERVAL,
             corner_return: None,
+            drag: DragLocomotion::default(),
         }
     }
 
@@ -101,10 +104,12 @@ impl FamiliarScene {
         let sprite_scale = settings.sprite_scale as f32;
         let font_size = settings.font_size as f32;
         let duration = Duration::from_secs_f64(settings.bubble_duration);
-        let sprite_changed = self.options.sprite_scale != sprite_scale;
+        let sprite_changed = self.options.render_sprite_scale() != sprite_scale;
         let font_changed = self.options.font_size != font_size;
-        let changed = sprite_changed || font_changed || self.options.bubble_duration != duration;
-        self.options.sprite_scale = sprite_scale;
+        let changed = self.options.sprite_scale != settings.sprite_scale
+            || font_changed
+            || self.options.bubble_duration != duration;
+        self.options.sprite_scale = settings.sprite_scale;
         self.options.font_size = font_size;
         self.options.bubble_duration = duration;
         self.renderer.set_sprite_scale(sprite_scale);
@@ -135,7 +140,37 @@ impl FamiliarScene {
         self.sync_visibility(now);
     }
 
-    pub fn begin_corner(&mut self, _now: Instant) {
+    pub fn begin_drag(&mut self, position: Point, units_per_logical: f64, now: Instant) {
+        if self.corner_active() {
+            self.finish_corner(now);
+        }
+        if !self.drag_active() {
+            self.drag
+                .begin(position, units_per_logical, self.facing, now);
+        }
+    }
+
+    pub fn observe_drag(&mut self, position: Point, units: f64, now: Instant) {
+        let change = self.drag.observe(position, units, now, self.options.paused);
+        if let Some(facing) = change.facing {
+            self.set_facing(facing);
+        }
+        self.sprite_dirty |= change.dirty;
+    }
+
+    pub fn finish_drag(&mut self, now: Instant) {
+        if self.drag_active() {
+            self.sprite_dirty |= self.drag.end();
+            self.next_demo = now + DEMO_INTERVAL;
+        }
+    }
+
+    pub fn drag_active(&self) -> bool {
+        self.drag.active()
+    }
+
+    pub fn begin_corner(&mut self, now: Instant) {
+        self.finish_drag(now);
         if self.corner_active() {
             return;
         }
@@ -208,6 +243,7 @@ impl FamiliarScene {
             return;
         }
         self.options.paused = paused;
+        self.drag.rebase(now);
         self.last_tick = now;
         self.next_demo = now + DEMO_INTERVAL;
     }
@@ -226,16 +262,20 @@ impl FamiliarScene {
                 if let Some(animation) = self.display.on_advance(self.player.animation()) {
                     self.select(animation, now);
                 }
-                if self.options.demo && now >= self.next_demo {
+                if self.options.demo && !self.drag_active() && now >= self.next_demo {
                     self.cycle(now);
                 }
             }
             self.bubble_dirty |= before != bubble::text(&self.latest_view, self.preview());
             let frame_at = now + self.player.until_next_frame(&self.atlas);
             deadline = Some(deadline.map_or(frame_at, |d| d.min(frame_at)));
-            if self.options.demo && !self.corner_active() {
+            if self.options.demo && !self.corner_active() && !self.drag_active() {
                 deadline = deadline.map(|d| d.min(self.next_demo));
             }
+        }
+        self.sprite_dirty |= self.drag.tick(now, self.options.paused, &self.atlas).dirty;
+        if let Some(at) = self.drag.deadline(now, &self.atlas, self.options.paused) {
+            deadline = Some(deadline.map_or(at, |d| d.min(at)));
         }
         deadline
     }
@@ -256,7 +296,10 @@ impl FamiliarScene {
     }
 
     pub fn sprite_size(&self) -> (u32, u32) {
-        self.scaled_size(bubble::dimensions(false, self.options.sprite_scale))
+        self.scaled_size(bubble::dimensions(
+            false,
+            self.options.render_sprite_scale(),
+        ))
     }
 
     pub fn bubble_size(&self) -> (u32, u32) {
@@ -276,16 +319,17 @@ impl FamiliarScene {
     pub fn render_sprite_raster(&mut self, raster: crate::raster::RasterSpec) -> Vec<u8> {
         let size = raster.physical_size();
         let mut frame = vec![0; size.0 as usize * size.1 as usize * 4];
+        let (animation, index) = self.sprite_pose();
         let sprite = self
             .atlas
-            .frame(self.player.animation(), self.player.frame_index())
+            .frame(animation, index)
             .with_facing(self.facing());
         // Sample the source atlas directly, retaining straight RGBA and hidden RGB.
         let width = f64::from(crate::sprite::LOGICAL_WIDTH)
-            * f64::from(self.options.sprite_scale)
+            * f64::from(self.options.render_sprite_scale())
             * self.options.scale;
         let height = f64::from(crate::sprite::LOGICAL_HEIGHT)
-            * f64::from(self.options.sprite_scale)
+            * f64::from(self.options.render_sprite_scale())
             * self.options.scale;
         for y in 0..size.1 {
             for x in 0..size.0 {
@@ -325,12 +369,11 @@ impl FamiliarScene {
     #[cfg(test)]
     pub fn render_sprite(&mut self, physical_size: (u32, u32)) -> Vec<u8> {
         let mut frame = vec![0; physical_size.0 as usize * physical_size.1 as usize * 4];
+        let (animation, index) = self.sprite_pose();
         self.renderer.compose_sprite(
             &mut frame,
             physical_size,
-            self.atlas
-                .frame(self.player.animation(), self.player.frame_index())
-                .with_facing(self.facing),
+            self.atlas.frame(animation, index).with_facing(self.facing),
         );
         self.sprite_dirty = false;
         frame
@@ -379,8 +422,16 @@ impl FamiliarScene {
         self.display.is_manual().then(|| self.player.animation())
     }
 
+    fn sprite_pose(&self) -> (Animation, usize) {
+        self.drag
+            .pose()
+            .unwrap_or((self.player.animation(), self.player.frame_index()))
+    }
+
     fn select(&mut self, animation: Animation, now: Instant) {
-        self.set_facing(selected_facing(animation, self.facing));
+        if !self.drag_active() {
+            self.set_facing(selected_facing(animation, self.facing));
+        }
         self.sprite_dirty |= self.player.animation() != animation || self.player.frame_index() != 0;
         self.player.select(animation);
         self.selection_index = Animation::ALL
@@ -449,6 +500,287 @@ mod tests {
         scene.render_sprite(scene.sprite_size());
         scene.render_bubble(scene.bubble_size());
         assert!(!scene.sprite_dirty && !scene.bubble_dirty);
+    }
+
+    #[test]
+    fn drag_preserves_manual_preview_cursor_bubble_and_release_heading() {
+        for mode in ["--manual", "--demo"] {
+            let mut s = scene(&[mode, "--animation", "running-left"]);
+            let now = s.last_tick;
+            let cursor = s.selection_index;
+            let bubble = s.render_bubble(s.bubble_size());
+            clean(&mut s);
+            s.begin_drag(Point::default(), 1.0, now);
+            assert_eq!(s.sprite_pose(), (Animation::RunningLeft, 0));
+            assert!(!s.sprite_dirty);
+            s.observe_drag(Point { x: 3.0, y: 0.0 }, 1.0, now);
+            assert_eq!(s.sprite_pose(), (Animation::RunningRight, 0));
+            assert_eq!(s.player.animation(), Animation::RunningLeft);
+            let end = now + Duration::from_secs(10);
+            s.tick(end);
+            assert_eq!(s.selection_index, cursor);
+            assert_eq!(s.preview(), Some(Animation::RunningLeft));
+            assert_eq!(s.render_bubble(s.bubble_size()), bubble);
+            let base = (s.player.animation(), s.player.frame_index(), s.last_tick);
+            s.finish_drag(end);
+            assert_eq!(s.facing(), Facing::Right);
+            assert_eq!(
+                base,
+                (s.player.animation(), s.player.frame_index(), s.last_tick)
+            );
+            assert_eq!(s.preview(), Some(Animation::RunningLeft));
+            assert!(s.display.is_manual());
+            assert_eq!(s.options.animation, Animation::RunningLeft);
+            assert_eq!(s.selection_index, cursor);
+            assert_eq!(s.next_demo, end + DEMO_INTERVAL);
+            s.tick(end);
+            assert_eq!(s.facing(), Facing::Right);
+            s.select(Animation::RunningLeft, end);
+            assert_eq!(
+                s.facing(),
+                Facing::Left,
+                "new explicit selection overrides retained heading"
+            );
+        }
+    }
+
+    #[test]
+    fn drag_leaves_source_updates_and_genuine_cue_completion_authoritative() {
+        let mut s = scene(&[]);
+        let now = s.last_tick;
+        let mut v = view(ActivityState::Working);
+        s.update(v.clone(), now);
+        s.begin_drag(Point::default(), 1.0, now);
+        s.observe_drag(Point { x: -3.0, y: 0.0 }, 1.0, now);
+        let mut expected = Player::new(Animation::Working);
+        let step = Duration::from_millis(17);
+        for i in 1..=20 {
+            let at = now + step * i;
+            expected.advance(step, &s.atlas);
+            s.observe_drag(
+                Point {
+                    x: -3.0,
+                    y: f64::from(i),
+                },
+                1.0,
+                at,
+            );
+            s.tick(at);
+            s.tick(at);
+            assert_eq!(s.player.frame_index(), expected.frame_index());
+            assert_eq!(
+                s.player.until_next_frame(&s.atlas),
+                expected.until_next_frame(&s.atlas)
+            );
+        }
+        let at = s.last_tick;
+        clean(&mut s);
+        v.following.as_mut().unwrap().summary = Some("Changed while held".into());
+        s.update(v.clone(), at);
+        assert!(s.bubble_dirty);
+        assert_eq!(s.latest_view, v);
+        assert_eq!(s.preview(), None);
+        assert!(!s.display.is_manual());
+        let mut outcome = v.base.clone().unwrap();
+        outcome.state = ActivityState::Succeeded;
+        v.cue = Some(Cue {
+            id: 42,
+            selection: outcome,
+        });
+        s.update(v.clone(), at);
+        assert_eq!(s.player.animation(), Animation::Succeeded);
+        assert_eq!(s.sprite_pose().0, Animation::RunningLeft);
+        let total: Duration = s
+            .atlas
+            .clip(Animation::Succeeded)
+            .frame_durations
+            .iter()
+            .copied()
+            .sum();
+        s.tick(at + total);
+        assert_eq!(s.player.animation(), Animation::Working);
+        s.finish_drag(at + total);
+        assert_eq!(s.player.animation(), Animation::Working);
+        assert_eq!(s.facing(), Facing::Left);
+        v.following.as_mut().unwrap().summary = Some("Still consumed".into());
+        s.update(v, at + total);
+        assert_eq!(s.player.animation(), Animation::Working);
+        s.begin_drag(Point::default(), 1.0, at + total);
+        s.observe_drag(Point { x: 3.0, y: 0.0 }, 1.0, at + total);
+        s.update(view(ActivityState::Waiting), at + total);
+        assert_eq!(s.player.animation(), Animation::Review);
+        assert_eq!(s.sprite_pose().0, Animation::RunningRight);
+        s.finish_drag(at + total);
+        assert_eq!(s.player.animation(), Animation::Review);
+    }
+
+    #[test]
+    fn drag_pause_and_corner_handoffs_never_leave_stale_overlay() {
+        let mut s = scene(&["--manual", "--animation", "working", "--paused"]);
+        let now = s.last_tick;
+        s.begin_drag(Point::default(), 1.0, now);
+        s.observe_drag(Point { x: 3.0, y: 0.0 }, 1.0, now);
+        assert_eq!(s.drag.pose(), None);
+        assert_eq!(s.sprite_pose(), (Animation::Working, 0));
+        let resume = now + Duration::from_secs(100);
+        s.set_paused(false, resume);
+        s.tick(resume);
+        assert_eq!(s.sprite_pose(), (Animation::RunningRight, 0));
+        s.tick(resume + Duration::from_millis(151));
+        s.set_paused(true, s.last_tick);
+        let frozen = s.sprite_pose();
+        let later = resume + Duration::from_secs(200);
+        s.tick(later);
+        assert_eq!(s.sprite_pose(), frozen);
+        s.set_paused(false, later);
+        s.tick(later);
+        assert_eq!(s.sprite_pose(), frozen);
+        s.begin_corner(later);
+        assert!(!s.drag_active() && s.corner_active());
+        s.face_corner(Facing::Left, later);
+        s.begin_drag(Point::default(), 1.0, later);
+        assert!(s.drag_active() && !s.corner_active());
+        assert_eq!(s.drag.pose(), None);
+        assert_eq!(s.sprite_pose().0, Animation::Working);
+        assert_eq!(s.preview(), Some(Animation::Working));
+        assert!(s.display.is_manual());
+    }
+
+    #[test]
+    fn manual_one_shot_finishes_under_drag_without_replaying_on_release() {
+        let mut s = scene(&["--manual", "--animation", "succeeded"]);
+        let now = s.last_tick;
+        let cursor = s.selection_index;
+        s.begin_drag(Point::default(), 1.0, now);
+        s.observe_drag(Point { x: 3.0, y: 0.0 }, 1.0, now);
+        let total: Duration = s
+            .atlas
+            .clip(Animation::Succeeded)
+            .frame_durations
+            .iter()
+            .copied()
+            .sum();
+        s.tick(now + total);
+        assert_eq!(s.player.animation(), Animation::Idle);
+        assert_eq!(s.preview(), Some(Animation::Idle));
+        assert_eq!(s.sprite_pose().0, Animation::RunningRight);
+        s.finish_drag(now + total);
+        assert_eq!(s.sprite_pose().0, Animation::Idle);
+        assert_eq!(s.facing(), Facing::Right);
+        assert_eq!(s.selection_index, cursor);
+        assert!(s.display.is_manual());
+    }
+
+    #[test]
+    fn corner_to_drag_handoff_does_not_replay_consumed_source_cues() {
+        let mut s = scene(&[]);
+        let now = s.last_tick;
+        s.begin_corner(now);
+        s.face_corner(Facing::Left, now);
+        let mut v = view(ActivityState::Succeeded);
+        v.cue = Some(Cue {
+            id: 77,
+            selection: v.base.clone().unwrap(),
+        });
+        s.update(v.clone(), now);
+        s.begin_drag(Point::default(), 1.0, now);
+        assert_eq!(s.sprite_pose().0, Animation::Idle);
+        assert!(!s.corner_active());
+        s.observe_drag(Point { x: 3.0, y: 0.0 }, 1.0, now);
+        v.following.as_mut().unwrap().summary = Some("Consumed during corner".into());
+        s.update(v, now);
+        assert_eq!(s.player.animation(), Animation::Idle);
+        s.finish_drag(now);
+        assert_eq!(s.sprite_pose().0, Animation::Idle);
+        assert_eq!(s.facing(), Facing::Right);
+        assert!(!s.display.is_manual());
+    }
+
+    #[test]
+    fn drag_renders_both_headings_from_canonical_hd_rgba_at_fractional_density() {
+        use crate::raster::{Density, RasterMode, RasterSpec};
+        let mut s = scene(&["--manual", "--animation", "working", "--scale", "1.375"]);
+        let now = s.last_tick;
+        s.begin_drag(Point::default(), 1.0, now);
+        let atlas = s.atlas.clone();
+        let source = atlas.frame(Animation::RunningRight, 0);
+        assert!(source.width > 192);
+        for (x, facing) in [(3.0, Facing::Right), (-3.0, Facing::Left)] {
+            s.observe_drag(Point { x, y: 0.0 }, 1.0, now);
+            assert_eq!(s.facing(), facing);
+            let frame = s.render_sprite(s.sprite_size());
+            let size = s.sprite_size();
+            // The compatibility painter fits the rounded canvas, not the atlas,
+            // to the buffer; fractional sprite extents can leave padding.
+            let sprite_scale = s.options.render_sprite_scale();
+            let logical = bubble::dimensions(false, sprite_scale);
+            let canvas_scale =
+                (size.0 as f32 / logical.0 as f32).min(size.1 as f32 / logical.1 as f32);
+            let left = (size.0 as f32 - logical.0 as f32 * canvas_scale) / 2.0;
+            let top = (size.1 as f32 - logical.1 as f32 * canvas_scale) / 2.0;
+            let right = left + (192.0 * sprite_scale) * canvas_scale;
+            let bottom = top + (208.0 * sprite_scale) * canvas_scale;
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let target = ((y * size.0 + x) * 4) as usize;
+                    let px = f64::from(x) + 0.5;
+                    let py = f64::from(y) + 0.5;
+                    if px < f64::from(left)
+                        || px >= f64::from(right)
+                        || py < f64::from(top)
+                        || py >= f64::from(bottom)
+                    {
+                        assert_eq!(&frame[target..target + 4], &[0; 4]);
+                        continue;
+                    }
+                    let u = (px - f64::from(left))
+                        / f64::from(canvas_scale)
+                        / (f64::from(sprite_scale) * 192.0);
+                    let v = (py - f64::from(top))
+                        / f64::from(canvas_scale)
+                        / (f64::from(sprite_scale) * 208.0);
+                    let sx = (u * f64::from(source.width)).floor() as usize;
+                    let sx = if facing == Facing::Left {
+                        source.width as usize - 1 - sx
+                    } else {
+                        sx
+                    };
+                    let sy = (v * f64::from(source.height)).floor() as usize;
+                    let offset = (sy * source.width as usize + sx) * 4;
+                    assert_eq!(&frame[target..target + 4], &source[offset..offset + 4]);
+                }
+            }
+            let raster = RasterSpec::fit(
+                size,
+                Density::from_preferred_scale(150).unwrap(),
+                RasterMode::ViewportDestination,
+            )
+            .unwrap();
+            let frame = s.render_sprite_raster(raster);
+            let size = raster.physical_size();
+            let width = 192.0 * f64::from(s.options.render_sprite_scale()) * s.options.scale;
+            let height = 208.0 * f64::from(s.options.render_sprite_scale()) * s.options.scale;
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let (lx, ly) =
+                        raster.buffer_to_logical((f64::from(x) + 0.5, f64::from(y) + 0.5));
+                    let target = ((y * size.0 + x) * 4) as usize;
+                    if lx >= width || ly >= height {
+                        assert_eq!(&frame[target..target + 4], &[0; 4]);
+                        continue;
+                    }
+                    let sx = (lx / width * f64::from(source.width)).floor() as usize;
+                    let sx = if facing == Facing::Left {
+                        source.width as usize - 1 - sx
+                    } else {
+                        sx
+                    };
+                    let sy = (ly / height * f64::from(source.height)).floor() as usize;
+                    let offset = (sy * source.width as usize + sx) * 4;
+                    assert_eq!(&frame[target..target + 4], &source[offset..offset + 4]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -669,8 +1001,8 @@ mod tests {
             assert!(!s.sprite_dirty && s.bubble_dirty);
             let size = raster.physical_size();
             let atlas = s.atlas.frame(s.player.animation(), s.player.frame_index());
-            let width = 192.0 * f64::from(s.options.sprite_scale) * scale;
-            let height = 208.0 * f64::from(s.options.sprite_scale) * scale;
+            let width = 192.0 * f64::from(s.options.render_sprite_scale()) * scale;
+            let height = 208.0 * f64::from(s.options.render_sprite_scale()) * scale;
             for y in 0..size.1 {
                 for x in 0..size.0 {
                     let (lx, ly) =
@@ -783,15 +1115,45 @@ mod tests {
     }
 
     #[test]
+    fn exact_default_and_same_raster_custom_scale_survive_apply_settings() {
+        let mut s = scene(&[]);
+        assert_eq!(s.options.sprite_scale, 0.7_f64);
+        assert_eq!(
+            s.options.sprite_scale,
+            FamiliarSettings::default().sprite_scale
+        );
+        assert!(!s.apply_settings(FamiliarSettings::default()).unwrap());
+        let size = s.sprite_size();
+        clean(&mut s);
+        let custom = FamiliarSettings {
+            sprite_scale: f64::from_bits(0.7_f64.to_bits() + 1),
+            ..FamiliarSettings::default()
+        };
+        assert_ne!(custom.sprite_scale, s.options.sprite_scale);
+        assert_eq!(custom.sprite_scale as f32, s.options.render_sprite_scale());
+        assert!(s.apply_settings(custom).unwrap());
+        assert_eq!(
+            s.options.sprite_scale.to_bits(),
+            custom.sprite_scale.to_bits()
+        );
+        assert_eq!(s.sprite_size(), size);
+        assert!(!s.sprite_dirty && !s.bubble_dirty);
+        assert!(!s.apply_settings(custom).unwrap());
+        assert!(s.apply_settings(FamiliarSettings::default()).unwrap());
+        assert_eq!(s.options.sprite_scale, 0.7_f64);
+        assert!(!s.sprite_dirty && !s.bubble_dirty);
+    }
+
+    #[test]
     fn independent_sizes_settings_and_reveal_never_resize_sprite() {
         let mut s = scene(&["--scale", "1.375"]);
         let now = s.last_tick;
-        assert_eq!(s.sprite_size(), (132, 143));
+        assert_eq!(s.sprite_size(), (186, 201));
         assert_eq!(s.bubble_size(), (528, 198));
         clean(&mut s);
         s.reveal(now);
         assert!(s.bubble_visible() && s.bubble_dirty && !s.sprite_dirty);
-        assert_eq!(s.sprite_size(), (132, 143));
+        assert_eq!(s.sprite_size(), (186, 201));
         clean(&mut s);
         let mut settings = FamiliarSettings::default();
         assert!(!s.apply_settings(settings).unwrap());

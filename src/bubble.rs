@@ -29,7 +29,7 @@ fn bounded_sprite_scale(scale: f32) -> f32 {
     if scale.is_finite() {
         scale.clamp(0.25, 2.0)
     } else {
-        0.5
+        crate::protocol::DEFAULT_SPRITE_SCALE as f32
     }
 }
 
@@ -2341,6 +2341,26 @@ mod tests {
                 &expected[y * SPRITE_WIDTH * 8..(y + 1) * SPRITE_WIDTH * 8]
             );
         }
+    }
+
+    #[test]
+    fn nonfinite_sprite_scale_uses_default_without_changing_custom_bounds() {
+        for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(bounded_sprite_scale(scale), 0.7);
+            assert_eq!(dimensions(false, scale), (135, 146));
+            assert_eq!(dimensions(true, scale), (384, 290));
+            let mut renderer = Renderer::new(None, 12.0).with_sprite_scale(scale);
+            assert_eq!(renderer.sprite_scale, 0.7);
+            renderer.set_sprite_scale(0.25);
+            assert_eq!(renderer.sprite_scale, 0.25);
+            renderer.set_sprite_scale(scale);
+            assert_eq!(renderer.sprite_scale, 0.7);
+        }
+        assert_eq!(bounded_sprite_scale(0.25), 0.25);
+        assert_eq!(bounded_sprite_scale(2.0), 2.0);
+        assert_eq!(bounded_sprite_scale(0.1), 0.25);
+        assert_eq!(bounded_sprite_scale(3.0), 2.0);
+        assert_eq!(Renderer::new(None, 12.0).sprite_scale, 1.0);
     }
 
     #[test]

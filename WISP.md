@@ -143,7 +143,7 @@ Select existing familiars → **Settings** → field → preset. Settings must b
 
 | Field | Presets |
 | --- | --- |
-| Sprite size | Small 0.25, Default 0.5, Large 1, XL 2 |
+| Sprite size | Small 0.5, Default 0.7, Large 1, XL 2 |
 | Text size | Small 10, Default 12, Large 16, XL 20 |
 | Bubble duration | Short 2, Default 5, Long 10, XL 30 seconds |
 
@@ -182,7 +182,7 @@ ACKs/queue acceptance are not durable-save guarantees. `numen doctor [--json]` r
 
 Labels/summaries are sanitized before terminal display and never shell-interpolated. `FZF_DEFAULT_OPTS`, `FZF_DEFAULT_OPTS_FILE` and `FZF_DEFAULT_COMMAND` are removed from fzf's environment. Unknown/duplicate output identities are rejected; selector output is capped at 64 KiB. Offline `presets` and the menu use the same `menu::presets` catalog.
 
-Info reveals existing transient bubbles without selection/source mutation; `--no-bubble` still hard-disables display without redacting wire/state metadata. Font size 12 and half-size sprite remain startup defaults, now editable per view. Source Code Pro fallback, unique-source bindings, per-selection targets and existing motion rules remain unchanged. The menu does not enable source adapters or add persistent profiles; updated Djinn builds default to discovery for the supported local interactive path, independently of Wisp setup.
+Info reveals existing transient bubbles without selection/source mutation; `--no-bubble` still hard-disables display without redacting wire/state metadata. Font size 12 and sprite scale 0.7 are startup defaults, editable per view. Source Code Pro fallback, unique-source bindings, per-selection targets and existing motion rules remain unchanged. The menu does not enable source adapters or add persistent profiles; updated Djinn builds default to discovery for the supported local interactive path, independently of Wisp setup.
 
 Close removes only selected views; closing the last retains the service/hotkey. Cancelling Open after bootstrap may leave an empty resident service: use `quit` to stop it. Quit requires the current graphical shutdown callback; headless/legacy handlers without one reject it. ACK `{"quitting":true}` means scheduled, not completed. Callback delivery follows ACK flush and client EOF (or 500 ms), ignores later pipelined input, and coalesces root event-loop exit/drop cleanup of all views, server/socket and hotkey. No source applications or metadata PIDs are killed. Service-info includes `service_instance` but no shutdown flag.
 

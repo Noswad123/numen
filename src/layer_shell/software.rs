@@ -179,6 +179,15 @@ pub struct Gesture {
     dragging: bool,
 }
 impl Gesture {
+    pub fn held(&self) -> bool {
+        self.owner.is_some()
+    }
+    pub fn owns_pointer(&self, pointer: u32) -> bool {
+        self.owner == Some(pointer)
+    }
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
     pub fn press(&mut self, pointer: u32, local: (f64, f64), origin: (i32, i32)) {
         if self.owner.is_some() {
             return;
@@ -464,11 +473,14 @@ mod tests {
     fn drag_uses_moving_origin_and_five_logical_pixel_threshold() {
         let mut gesture = Gesture::default();
         gesture.press(1, (10.0, 12.0), (100, 200));
+        assert!(gesture.held());
+        assert!(!gesture.is_dragging());
         assert_eq!(gesture.moved(1, (14.0, 12.0), (100, 200)), None);
         assert_eq!(gesture.moved(1, (15.0, 12.0), (100, 200)), Some((105, 200)));
         assert_eq!(gesture.moved(1, (10.0, 12.0), (105, 200)), Some((105, 200)));
         assert_eq!(gesture.moved(1, (13.0, 14.0), (105, 200)), Some((108, 202)));
         assert!(!gesture.release(1));
+        assert!(!gesture.held());
         gesture.press(1, (10.0, 12.0), (100, 200));
         assert!(gesture.release(1));
     }

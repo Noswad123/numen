@@ -106,6 +106,20 @@ impl MenuInput {
                 return (MenuResult::None, self.model.pointer_motion((-1.0, -1.0)));
             }
             PointerEventKind::Press { button: 0x111, .. } => MenuResult::Dismiss,
+            PointerEventKind::Axis { vertical, .. } => {
+                // Wheel steps are rows; continuous touchpad motion is logical
+                // pixels. Do not count the same event's two representations twice.
+                let delta = if vertical.discrete != 0 {
+                    f64::from(vertical.discrete) * 30.0
+                } else {
+                    vertical.absolute
+                };
+                if self.model.scroll(delta) {
+                    MenuResult::Changed
+                } else {
+                    MenuResult::None
+                }
+            }
             PointerEventKind::Press { button, .. } if interactive => {
                 self.model.pointer_press(button, position);
                 MenuResult::None
@@ -118,7 +132,6 @@ impl MenuInput {
                 self.model.pointer_press(0x110, (-1.0, -1.0));
                 MenuResult::None
             }
-            _ => MenuResult::None,
         };
         if result == MenuResult::Changed {
             self.invalidate();
@@ -242,6 +255,14 @@ impl State {
             return Ok(());
         }
         self.dismiss_popups();
+        let now = Instant::now();
+        // Finish before geometry checks or owner filtering can hide releases.
+        for view in self.views.values_mut() {
+            if let Some(native) = &mut view.native {
+                native.finish_drag(&mut view.scene, now);
+                native.suspend_corner(now);
+            }
+        }
         ensure!(
             point.0.is_finite() && point.1.is_finite(),
             "invalid menu position"
@@ -350,14 +371,6 @@ impl State {
             },
             parent: native.identity,
         });
-        // Menu ownership suspends sprite input globally, so releases from other
-        // pointers may be filtered out. Cancel their held gestures first.
-        for view in self.views.values_mut() {
-            if let Some(native) = &mut view.native {
-                native.gesture = Gesture::default();
-                native.suspend_corner(now);
-            }
-        }
         Ok(())
     }
 
@@ -567,6 +580,7 @@ impl State {
             Action::SetPaused(paused) => view.scene.set_paused(paused, now),
             Action::CloseFamiliar => {
                 if let Some(n) = &mut view.native {
+                    n.finish_drag(&mut view.scene, now);
                     n.cancel_corner(&mut view.scene, now);
                 } else {
                     view.scene.finish_corner(now);
@@ -583,6 +597,7 @@ impl State {
                     settings.validate()?;
                     if settings.sprite_scale != view.settings.sprite_scale {
                         if let Some(n) = &mut view.native {
+                            n.finish_drag(&mut view.scene, now);
                             n.cancel_corner(&mut view.scene, now);
                         } else {
                             view.scene.finish_corner(now);
@@ -705,12 +720,486 @@ delegate_xdg_popup!(State);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::{
+        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    };
     use smithay_client_toolkit::reexports::{
         client::Dispatch,
         protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
             self, WpFractionalScaleV1,
         },
     };
+
+    smithay_client_toolkit::reexports::client::delegate_noop!(State: ignore ZwlrVirtualPointerManagerV1);
+    smithay_client_toolkit::reexports::client::delegate_noop!(State: ignore ZwlrVirtualPointerV1);
+
+    fn private_input_guard() -> Result<()> {
+        use std::{
+            io::Read,
+            os::unix::fs::{FileTypeExt, MetadataExt},
+            path::Component,
+        };
+        ensure!(
+            std::env::var("NUMEN_TEST_PRIVATE_INPUT").as_deref() == Ok("1"),
+            "private input refused: NUMEN_TEST_PRIVATE_INPUT must be 1"
+        );
+        ensure!(
+            std::env::var_os("WAYLAND_SOCKET").is_none(),
+            "private input refused: inherited WAYLAND_SOCKET bypasses socket validation"
+        );
+        let runtime = std::fs::canonicalize(
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .context("private input refused: XDG_RUNTIME_DIR missing")?,
+        )?;
+        let approved = Path::new("/tmp/opencode");
+        ensure!(
+            runtime.starts_with(approved) && runtime != approved,
+            "private input refused: runtime must be a private directory below /tmp/opencode"
+        );
+        // SAFETY: geteuid has no arguments or memory-safety preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let metadata = std::fs::metadata(&runtime)?;
+        ensure!(
+            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o022 == 0,
+            "private input refused: runtime is not an owned, non-writable-by-others directory"
+        );
+        let display = std::env::var_os("WAYLAND_DISPLAY")
+            .context("private input refused: WAYLAND_DISPLAY missing")?;
+        let socket = std::fs::canonicalize(runtime.join(display))?;
+        ensure!(
+            socket.starts_with(&runtime),
+            "private input refused: Wayland socket escapes runtime"
+        );
+        let metadata = std::fs::metadata(&socket)?;
+        ensure!(
+            metadata.file_type().is_socket() && metadata.uid() == uid,
+            "private input refused: Wayland socket is not an owned Unix socket"
+        );
+        let pid: u32 = std::env::var("NUMEN_TEST_PRIVATE_COMPOSITOR_PID")
+            .context("private input refused: NUMEN_TEST_PRIVATE_COMPOSITOR_PID missing")?
+            .parse()
+            .context("private input refused: compositor PID is not a positive integer")?;
+        ensure!(pid > 0, "private input refused: invalid compositor PID");
+        let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            .context("private input refused: HYPRLAND_INSTANCE_SIGNATURE missing")?;
+        let mut components = Path::new(&signature).components();
+        ensure!(
+            matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
+            "private input refused: invalid instance signature"
+        );
+        let lock_path =
+            std::fs::canonicalize(runtime.join("hypr").join(&signature).join("hyprland.lock"))?;
+        ensure!(
+            lock_path.parent() == Some(runtime.join("hypr").join(&signature).as_path()),
+            "private input refused: instance lock escapes its private directory"
+        );
+        let file = std::fs::File::open(lock_path)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.uid() == uid && metadata.len() <= 4096,
+            "private input refused: invalid instance lock"
+        );
+        let mut lock = String::new();
+        file.take(4097).read_to_string(&mut lock)?;
+        let lines: Vec<_> = lock.lines().collect();
+        ensure!(
+            lines.len() == 2 && lines[0] == pid.to_string(),
+            "private input refused: lock PID does not match expected private compositor"
+        );
+        ensure!(
+            std::fs::canonicalize(runtime.join(lines[1]))? == socket,
+            "private input refused: lock Wayland socket does not match WAYLAND_DISPLAY"
+        );
+        let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+        ensure!(
+            std::fs::metadata(&process)?.uid() == uid
+                && std::fs::read_to_string(process.join("comm"))?.trim() == "Hyprland",
+            "private input refused: expected compositor is not an owned live Hyprland process"
+        );
+        Ok(())
+    }
+
+    struct PrivateVirtualPointer {
+        pointer: ZwlrVirtualPointerV1,
+        manager: ZwlrVirtualPointerManagerV1,
+    }
+
+    impl Drop for PrivateVirtualPointer {
+        fn drop(&mut self) {
+            self.pointer.destroy();
+            self.manager.destroy();
+        }
+    }
+
+    fn pump_private_input(
+        state: &mut State,
+        connection: &Connection,
+        event_loop: &mut EventLoop<State>,
+        qh: &QueueHandle<State>,
+        ready: impl Fn(&State) -> bool,
+    ) -> Result<()> {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = Instant::now();
+            ensure!(
+                now < limit,
+                "private virtual input condition timed out (five seconds)"
+            );
+            state.refresh_surfaces(qh, now)?;
+            for view in state.views.values_mut() {
+                if let Some(n) = &mut view.native {
+                    n.turn(
+                        &mut view.scene,
+                        now,
+                        false,
+                        &state.raw_compositor,
+                        qh,
+                        &mut None,
+                    )?;
+                }
+            }
+            connection.flush()?;
+            if ready(state) {
+                return Ok(());
+            }
+            event_loop.dispatch(Some(Duration::from_millis(10)), state)?;
+        }
+    }
+
+    fn opaque_private_sprite_position(state: &mut State) -> Result<(i32, i32)> {
+        let view = state.views.get_mut("virtual-drag").unwrap();
+        let native = view.native.as_ref().unwrap();
+        let origin = native.committed_origin;
+        let spec = native
+            .sprite_scaling
+            .state
+            .committed
+            .context("private sprite not submitted")?;
+        let dirty = view.scene.sprite_dirty;
+        let rgba = view.scene.render_sprite_raster(spec);
+        view.scene.sprite_dirty = dirty;
+        let physical = spec.physical_size();
+        let logical = spec.logical_size();
+        let opaque: Vec<_> = (0..logical.1)
+            .flat_map(|y| (0..logical.0).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let px =
+                    ((f64::from(x) + 0.5) * f64::from(physical.0) / f64::from(logical.0)) as u32;
+                let py =
+                    ((f64::from(y) + 0.5) * f64::from(physical.1) / f64::from(logical.1)) as u32;
+                rgba[((py * physical.0 + px) * 4 + 3) as usize] == 255
+            })
+            .collect();
+        ensure!(
+            !opaque.is_empty(),
+            "fixture sprite has no opaque input pixels"
+        );
+        let center = opaque.iter().fold((0i64, 0i64), |(x, y), p| {
+            (x + i64::from(p.0), y + i64::from(p.1))
+        });
+        let center = (
+            center.0 / opaque.len() as i64,
+            center.1 / opaque.len() as i64,
+        );
+        let &(x, y) = opaque
+            .iter()
+            .min_by_key(|&&(x, y)| {
+                (i64::from(x) - center.0).pow(2) + (i64::from(y) - center.1).pow(2)
+            })
+            .unwrap();
+        Ok((origin.0 + x as i32, origin.1 + y as i32))
+    }
+
+    #[test]
+    #[ignore = "injects Wayland input ONLY into an explicitly guarded private headless Hyprland"]
+    fn private_wayland_virtual_drag_lifecycle() -> Result<()> {
+        use crate::{animation::Animation, motion::Facing};
+        use clap::Parser;
+        use smithay_client_toolkit::seat::pointer::PointerData;
+        // No connection, registry discovery, or protocol binding precedes this guard.
+        private_input_guard().context("private virtual input safety guard failed")?;
+        let Prepared {
+            connection,
+            queue,
+            mut state,
+        } = prepare()?;
+        let outputs: Vec<_> = state.outputs.outputs().collect();
+        ensure!(
+            outputs.len() == 1
+                && state
+                    .outputs
+                    .info(&outputs[0])
+                    .is_some_and(|info| info.name.as_deref() == Some("HEADLESS-1")),
+            "private input refused: require exactly one output named HEADLESS-1"
+        );
+        let output = outputs[0].clone();
+        let dimensions = state
+            .outputs
+            .info(&output)
+            .as_ref()
+            .and_then(output_dimensions)
+            .context("private HEADLESS-1 logical dimensions unavailable")?;
+        ensure!(
+            dimensions.0 >= 600 && dimensions.1 >= 400,
+            "private output too small for isolated drag fixture"
+        );
+        let qh = queue.handle();
+        let manager: ZwlrVirtualPointerManagerV1 = state.registry.bind_one(&qh, 2..=2, ())
+            .context("private compositor must advertise zwlr_virtual_pointer_manager_v1 version 2; no input fallback")?;
+        let input = PrivateVirtualPointer {
+            pointer: manager.create_virtual_pointer_with_output(None, Some(&output), &qh, ()),
+            manager,
+        };
+        let Some(crate::Command::Run(mut options)) =
+            crate::Cli::parse_from(["numen", "run"]).command
+        else {
+            unreachable!()
+        };
+        options.manual = true;
+        options.no_bubble = true;
+        options.no_preferences = true;
+        options.paused = false;
+        options.animation = Animation::Waiting;
+        state.options = Some(options);
+        state.add_scene("virtual-drag".into(), DEFAULT_CHARACTER_ID, None)?;
+        state.add_scene("untouched".into(), DEFAULT_CHARACTER_ID, None)?;
+        let mut event_loop = EventLoop::<State>::try_new()?;
+        WaylandSource::new(connection.clone(), queue)
+            .insert(event_loop.handle())
+            .map_err(|e| anyhow::anyhow!("insert private virtual input source: {e}"))?;
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            !s.pointers.is_empty()
+                && s.views.values().all(|v| {
+                    v.native
+                        .as_ref()
+                        .is_some_and(|n| n.configured && n.sprite_size.0 > 0 && !n.frame_pending)
+                })
+        })?;
+        for (id, origin) in [("virtual-drag", (100, 100)), ("untouched", (400, 100))] {
+            let n = state.views.get_mut(id).unwrap().native.as_mut().unwrap();
+            n.origin = origin;
+            n.layout_dirty = true;
+        }
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            s.views.values().all(|v| {
+                v.native
+                    .as_ref()
+                    .is_some_and(|n| !n.frame_pending && n.origin == n.committed_origin)
+            })
+        })?;
+        let other_origin = state.views["untouched"]
+            .native
+            .as_ref()
+            .unwrap()
+            .committed_origin;
+        let press_position = opaque_private_sprite_position(&mut state)?;
+        let started = Instant::now();
+        let move_to = |x: i32, y: i32| {
+            input.pointer.motion_absolute(
+                started.elapsed().as_millis() as u32,
+                x as u32,
+                y as u32,
+                dimensions.0 as u32,
+                dimensions.1 as u32,
+            );
+            input.pointer.frame();
+        };
+        move_to(1, 1);
+        let leave_by = Instant::now() + Duration::from_millis(50);
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |_| {
+            Instant::now() >= leave_by
+        })?;
+        let previous_enters: Vec<_> = state
+            .pointers
+            .iter()
+            .map(|p| {
+                (
+                    p.themed.pointer().id().protocol_id(),
+                    p.themed
+                        .pointer()
+                        .data::<PointerData>()
+                        .and_then(PointerData::latest_enter_serial),
+                )
+            })
+            .collect();
+        move_to(press_position.0, press_position.1);
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            s.pointers.iter().any(|p| {
+                let previous = previous_enters
+                    .iter()
+                    .find(|(id, _)| *id == p.themed.pointer().id().protocol_id())
+                    .and_then(|(_, serial)| *serial);
+                p.themed.pointer().data::<PointerData>().is_some_and(|d| {
+                    d.latest_enter_serial().is_some() && d.latest_enter_serial() != previous
+                })
+            })
+        })?;
+        input.pointer.button(
+            started.elapsed().as_millis() as u32,
+            0x110,
+            wl_pointer::ButtonState::Pressed,
+        );
+        input.pointer.frame();
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            let n = s.views["virtual-drag"].native.as_ref().unwrap();
+            s.pointers.iter().any(|p| {
+                n.gesture
+                    .owns_pointer(p.themed.pointer().id().protocol_id())
+            })
+        })?;
+        move_to(press_position.0 + 30, press_position.1);
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            let v = &s.views["virtual-drag"];
+            v.scene.drag_active()
+                && v.scene.facing() == Facing::Right
+                && v.native.as_ref().unwrap().committed_origin.0 > 100
+        })?;
+        let first = assert_sprite_pose(&mut state, "virtual-drag", &[Animation::RunningRight]);
+        let right_origin = state.views["virtual-drag"]
+            .native
+            .as_ref()
+            .unwrap()
+            .committed_origin;
+        let advance_by = Instant::now() + Duration::from_millis(150);
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |_| {
+            Instant::now() >= advance_by
+        })?;
+        let advanced = assert_sprite_pose(&mut state, "virtual-drag", &[Animation::RunningRight]);
+        assert_ne!(
+            first, advanced,
+            "real frame callbacks must animate at constant pointer position"
+        );
+        move_to(press_position.0 - 20, press_position.1);
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            let v = &s.views["virtual-drag"];
+            v.scene.facing() == Facing::Left
+                && v.native.as_ref().unwrap().committed_origin.0 < right_origin.0
+        })?;
+        assert_sprite_pose(&mut state, "virtual-drag", &[Animation::RunningLeft]);
+        input.pointer.button(
+            started.elapsed().as_millis() as u32,
+            0x110,
+            wl_pointer::ButtonState::Released,
+        );
+        input.pointer.frame();
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            !s.views["virtual-drag"].scene.drag_active()
+        })?;
+        assert_eq!(state.views["virtual-drag"].scene.facing(), Facing::Left);
+        assert_sprite_pose(&mut state, "virtual-drag", &[Animation::Waiting]);
+        let origin = state.views["virtual-drag"]
+            .native
+            .as_ref()
+            .unwrap()
+            .committed_origin;
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            !s.views["virtual-drag"]
+                .native
+                .as_ref()
+                .unwrap()
+                .frame_pending
+        })?;
+        let click_position = opaque_private_sprite_position(&mut state)?;
+        move_to(click_position.0, click_position.1);
+        // The same connection orders motion before the following button press.
+        input.pointer.button(
+            started.elapsed().as_millis() as u32,
+            0x110,
+            wl_pointer::ButtonState::Pressed,
+        );
+        input.pointer.frame();
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            let n = s.views["virtual-drag"].native.as_ref().unwrap();
+            s.pointers.iter().any(|p| {
+                n.gesture
+                    .owns_pointer(p.themed.pointer().id().protocol_id())
+            })
+        })?;
+        move_to(click_position.0 + 2, click_position.1);
+        let subslop_by = Instant::now() + Duration::from_millis(50);
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            assert!(
+                !s.views["virtual-drag"].scene.drag_active(),
+                "subslop motion must not start an overlay"
+            );
+            assert_eq!(s.views["virtual-drag"].scene.facing(), Facing::Left);
+            Instant::now() >= subslop_by
+        })?;
+        input.pointer.button(
+            started.elapsed().as_millis() as u32,
+            0x110,
+            wl_pointer::ButtonState::Released,
+        );
+        input.pointer.frame();
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            let n = s.views["virtual-drag"].native.as_ref().unwrap();
+            s.pointers.iter().all(|p| {
+                !n.gesture
+                    .owns_pointer(p.themed.pointer().id().protocol_id())
+            })
+        })?;
+        assert!(!state.views["virtual-drag"].scene.drag_active());
+        assert_eq!(state.views["virtual-drag"].scene.facing(), Facing::Left);
+        assert_eq!(
+            state.views["virtual-drag"]
+                .native
+                .as_ref()
+                .unwrap()
+                .committed_origin,
+            origin
+        );
+        assert_eq!(
+            state.views["untouched"]
+                .native
+                .as_ref()
+                .unwrap()
+                .committed_origin,
+            other_origin
+        );
+        assert_sprite_pose(&mut state, "virtual-drag", &[Animation::Waiting]);
+        // A press on transparent sprite-cell padding must pass through after
+        // release, even though that padding was captured during the drag.
+        let padding_position = {
+            let n = state.views["virtual-drag"].native.as_ref().unwrap();
+            assert!(!n.input_captured);
+            assert!(n.alpha_input.is_some() && n.full_input.is_some());
+            assert!(
+                !n.alpha_rectangles
+                    .iter()
+                    .any(|&(x, y, w, h)| { x <= 1 && 1 < x + w && y <= 1 && 1 < y + h }),
+                "fixture padding must be outside the last painted alpha region"
+            );
+            (n.committed_origin.0 + 1, n.committed_origin.1 + 1)
+        };
+        move_to(padding_position.0, padding_position.1);
+        input.pointer.button(
+            started.elapsed().as_millis() as u32,
+            0x110,
+            wl_pointer::ButtonState::Pressed,
+        );
+        input.pointer.frame();
+        let padding_by = Instant::now() + Duration::from_millis(50);
+        pump_private_input(&mut state, &connection, &mut event_loop, &qh, |s| {
+            let n = s.views["virtual-drag"].native.as_ref().unwrap();
+            assert!(
+                !n.gesture.held() && !n.input_captured,
+                "idle transparent padding must not receive a press"
+            );
+            Instant::now() >= padding_by
+        })?;
+        input.pointer.button(
+            started.elapsed().as_millis() as u32,
+            0x110,
+            wl_pointer::ButtonState::Released,
+        );
+        input.pointer.frame();
+        connection.flush()?;
+        drop(input);
+        state.views.clear();
+        connection.flush()?;
+        Ok(())
+    }
 
     fn inject_parent_density(
         state: &mut State,
@@ -793,12 +1282,27 @@ mod tests {
     }
 
     fn navigate(input: &mut MenuInput, submenu: &str) -> MenuResult {
-        let point = input
-            .model
-            .visible_position_for_submenu(submenu)
-            .or_else(|| input.model.visible_position_for_navigation("Next"))
-            .expect("visible submenu or next page");
-        click(input, row(point))
+        if let Some(point) = input.model.visible_position_for_submenu(submenu) {
+            click(input, row(point))
+        } else {
+            scroll(input, input.owner, 30.0).0
+        }
+    }
+
+    fn scroll(input: &mut MenuInput, owner: u32, delta: f64) -> (MenuResult, bool) {
+        input.pointer(
+            owner,
+            &PointerEventKind::Axis {
+                time: 0,
+                horizontal: Default::default(),
+                vertical: smithay_client_toolkit::seat::pointer::AxisScroll {
+                    absolute: delta,
+                    ..Default::default()
+                },
+                source: None,
+            },
+            (40.0, 19.0),
+        )
     }
 
     #[test]
@@ -837,7 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn page_navigation_cannot_select_replacement_rows_before_their_frame() {
+    fn scrolling_cannot_select_replacement_rows_before_their_frame() {
         use crate::{
             activity::FocusTarget,
             context_menu::{AttachmentContext, ChatChoice},
@@ -847,7 +1351,7 @@ mod tests {
                 attachments: Some(AttachmentContext {
                     current: None,
                     available: true,
-                    choices: (0..9)
+                    choices: (0..16)
                         .map(|index| ChatChoice {
                             target: FocusTarget {
                                 source: "test".into(),
@@ -871,14 +1375,10 @@ mod tests {
         presented(&mut input);
         assert_eq!(click(&mut input, attach), MenuResult::Changed);
         presented(&mut input);
-        let next = row(input.model.visible_position_for_navigation("Next").unwrap());
-        assert_eq!(click(&mut input, next), MenuResult::Changed);
+        assert_eq!(scroll(&mut input, 2, 30.0), (MenuResult::None, false));
+        assert_eq!(scroll(&mut input, 1, 30.0), (MenuResult::Changed, true));
         presented(&mut input);
-        let previous = row(input
-            .model
-            .visible_position_for_navigation("Previous")
-            .unwrap());
-        assert_eq!(click(&mut input, previous), MenuResult::Changed);
+        assert_eq!(scroll(&mut input, 1, -30.0), (MenuResult::Changed, true));
         let choice = action_row(&input, Action::Attach(2));
         assert_eq!(click(&mut input, choice), MenuResult::None);
         input.committed();
@@ -889,6 +1389,61 @@ mod tests {
         assert_eq!(
             click(&mut input, choice),
             MenuResult::Action(Action::Attach(2))
+        );
+    }
+
+    #[test]
+    fn wheel_scroll_counts_steps_once_and_right_click_still_dismisses() {
+        let mut input = input();
+        // A compositor-constrained root uses scrolling, not navigation rows.
+        input.configure((180, 68));
+        presented(&mut input);
+        let wheel = PointerEventKind::Axis {
+            time: 0,
+            horizontal: Default::default(),
+            vertical: smithay_client_toolkit::seat::pointer::AxisScroll {
+                absolute: 90.0,
+                discrete: 1,
+                stop: false,
+            },
+            source: Some(wl_pointer::AxisSource::Wheel),
+        };
+        assert_eq!(
+            input.pointer(2, &wheel, (40.0, 19.0)),
+            (MenuResult::None, false)
+        );
+        assert_eq!(
+            input.pointer(1, &wheel, (40.0, 19.0)),
+            (MenuResult::Changed, true)
+        );
+        // One wheel step moved precisely one entry, revealing Settings rather
+        // than counting the absolute displacement as another three entries.
+        assert!(
+            input
+                .model
+                .visible_position_for_submenu("Settings")
+                .is_some()
+        );
+        assert!(
+            input
+                .model
+                .visible_position_for_action(Action::SetPaused(true))
+                .is_some()
+        );
+        for label in ["Previous", "Next", "Dismiss"] {
+            assert!(input.model.visible_position_for_navigation(label).is_none());
+        }
+        assert_eq!(
+            input.pointer(
+                1,
+                &PointerEventKind::Press {
+                    button: 0x111,
+                    time: 0,
+                    serial: 0
+                },
+                (40.0, 19.0)
+            ),
+            (MenuResult::Dismiss, false)
         );
     }
 
@@ -1051,6 +1606,7 @@ mod tests {
         assert!(writable_preference(&preference).is_none());
     }
 
+    #[track_caller]
     fn pump_until(
         state: &mut State,
         connection: &Connection,
@@ -1061,7 +1617,27 @@ mod tests {
         let limit = Instant::now() + Duration::from_secs(6);
         loop {
             let now = Instant::now();
-            ensure!(now < limit, "private fixture condition timed out");
+            if now >= limit {
+                for (id, view) in &state.views {
+                    if let Some(n) = &view.native {
+                        eprintln!(
+                            "Timed out familiar={id} paused={} corner={} origin={:?} committed={:?} popup={} frame_pending={} buffers_blocked={}",
+                            view.scene.options.paused,
+                            view.scene.corner_active(),
+                            n.origin,
+                            n.committed_origin,
+                            n.popup.is_some(),
+                            n.frame_pending,
+                            n.buffers_blocked
+                        );
+                    }
+                }
+            }
+            ensure!(
+                now < limit,
+                "private fixture condition timed out at {}",
+                std::panic::Location::caller()
+            );
             if let Some(snapshot) = state.snapshots.take() {
                 state.reconcile(snapshot, now)?;
             }
@@ -1141,29 +1717,21 @@ mod tests {
         view.scene.sprite_dirty = dirty;
         let facing = view.scene.facing();
         let atlas = &state.atlases[view.scene.character.id];
-        let width = 192.0 * f64::from(view.scene.options.sprite_scale) * view.scene.options.scale;
-        let height = 208.0 * f64::from(view.scene.options.sprite_scale) * view.scene.options.scale;
+        let width =
+            192.0 * f64::from(view.scene.options.render_sprite_scale()) * view.scene.options.scale;
+        let height =
+            208.0 * f64::from(view.scene.options.render_sprite_scale()) * view.scene.options.scale;
         assert!(
             poses.iter().any(|&pose| {
                 (0..atlas.clip(pose).frame_durations.len()).any(|frame| {
                     let mut expected = vec![0; actual.len()];
-                    let source = atlas.frame(pose, frame);
+                    let source = atlas.frame(pose, frame).with_facing(facing);
                     for y in 0..size.1 {
                         for x in 0..size.0 {
                             let lx = f64::from(x) + 0.5;
                             let ly = f64::from(y) + 0.5;
                             if lx < width && ly < height {
-                                let sx = ((lx / width * f64::from(source.width)).floor() as usize)
-                                    .min(source.width as usize - 1);
-                                let sx = if facing == crate::motion::Facing::Left {
-                                    source.width as usize - 1 - sx
-                                } else {
-                                    sx
-                                };
-                                let sy = ((ly / height * f64::from(source.height)).floor()
-                                    as usize)
-                                    .min(source.height as usize - 1);
-                                let from = (sy * source.width as usize + sx) * 4;
+                                let from = source.source_offset(lx / width, ly / height);
                                 let to = (y as usize * size.0 as usize + x as usize) * 4;
                                 expected[to..to + 4].copy_from_slice(&source[from..from + 4]);
                             }
@@ -1379,7 +1947,7 @@ mod tests {
         id: &str,
         label: &str,
     ) -> Result<()> {
-        for _ in 0..8 {
+        for _ in 0..1024 {
             let p = state
                 .views
                 .get_mut(id)
@@ -1409,7 +1977,7 @@ mod tests {
         id: &str,
         action: Action,
     ) -> Result<()> {
-        for _ in 0..8 {
+        for _ in 0..1024 {
             pump_until(state, connection, event_loop, qh, |s| popup_ready(s, id))?;
             let p = state
                 .views
@@ -1447,15 +2015,355 @@ mod tests {
                 }
                 return Ok(());
             }
-            let next = p
-                .input
-                .model
-                .visible_position_for_navigation("Next")
-                .context("action unavailable")?;
-            assert_eq!(click(&mut p.input, row(next)), MenuResult::Changed);
+            let owner = p.owner();
+            ensure!(
+                scroll(&mut p.input, owner, 30.0).0 == MenuResult::Changed,
+                "action unavailable: {action:?}"
+            );
             p.dirty = true;
         }
         anyhow::bail!("action unavailable: {action:?}")
+    }
+
+    #[test]
+    #[ignore = "requires an existing Wayland layer-shell compositor; isolated local surfaces only"]
+    fn private_wayland_drag_lifecycle() -> Result<()> {
+        use crate::{animation::Animation, motion::Facing};
+        use clap::Parser;
+        let Prepared {
+            connection,
+            queue,
+            mut state,
+        } = prepare()?;
+        let Some(crate::Command::Run(mut options)) =
+            crate::Cli::parse_from(["numen", "run"]).command
+        else {
+            unreachable!()
+        };
+        options.manual = true;
+        options.no_bubble = true;
+        options.no_preferences = true;
+        options.animation = Animation::Waiting;
+        state.options = Some(options.clone());
+        state.add_scene("drag-test".into(), DEFAULT_CHARACTER_ID, None)?;
+        options.animation = Animation::RunningLeft;
+        state.options = Some(options);
+        state.add_scene("manual-test".into(), DEFAULT_CHARACTER_ID, None)?;
+        let qh = queue.handle();
+        let mut event_loop = EventLoop::<State>::try_new()?;
+        WaylandSource::new(connection.clone(), queue)
+            .insert(event_loop.handle())
+            .map_err(|e| anyhow::anyhow!("insert drag fixture source: {e}"))?;
+        let press = PointerEventKind::Press {
+            button: 0x110,
+            time: 0,
+            serial: 0,
+        };
+        let motion = PointerEventKind::Motion { time: 0 };
+        let release = PointerEventKind::Release {
+            button: 0x110,
+            time: 0,
+            serial: 0,
+        };
+        for id in ["drag-test", "manual-test"] {
+            pump_until(&mut state, &connection, &mut event_loop, &qh, |s| {
+                s.views[id]
+                    .native
+                    .as_ref()
+                    .is_some_and(|n| n.configured && n.sprite_size.0 > 0 && !n.frame_pending)
+            })?;
+            // Establish room in both directions using only this fixture's surface.
+            {
+                let view = state.views.get_mut(id).unwrap();
+                let n = view.native.as_mut().unwrap();
+                n.origin = (100, 100);
+                n.layout_dirty = true;
+                n.present(&mut view.scene, &state.raw_compositor, &qh, Instant::now())?;
+            }
+            pump_until(&mut state, &connection, &mut event_loop, &qh, |s| {
+                !s.views[id].native.as_ref().unwrap().frame_pending
+            })?;
+            let now = Instant::now();
+            let initial_facing = state.views[id].scene.facing();
+            {
+                let view = state.views.get_mut(id).unwrap();
+                let n = view.native.as_mut().unwrap();
+                n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), now);
+                assert!(n.input_captured && n.gesture.held());
+                assert!(n.alpha_input.is_some() && n.full_input.is_some());
+                assert!(
+                    n.input_rectangles > 1,
+                    "idle alpha is not the full sprite rectangle"
+                );
+                n.pointer_input(&mut view.scene, 1, &motion, (14.0, 10.0), now);
+                assert!(!view.scene.drag_active());
+                assert_eq!(view.scene.facing(), initial_facing);
+                n.pointer_input(&mut view.scene, 1, &release, (14.0, 10.0), now);
+                assert!(!n.input_captured && !n.gesture.held());
+                assert!(!view.scene.drag_active());
+                assert_eq!(view.scene.facing(), initial_facing);
+                assert_eq!(n.committed_origin, (100, 100));
+                n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), now);
+                n.pointer_input(&mut view.scene, 1, &motion, (30.0, 10.0), now);
+                assert!(view.scene.drag_active());
+                assert_eq!(
+                    view.scene.facing(),
+                    initial_facing,
+                    "unsubmitted movement has no heading"
+                );
+                n.pointer_input(&mut view.scene, 2, &release, (30.0, 10.0), now);
+                assert!(view.scene.drag_active());
+                assert!(
+                    n.input_captured,
+                    "wrong-seat release cannot restore the owner's input"
+                );
+                n.frame_pending = true;
+                n.turn(
+                    &mut view.scene,
+                    now,
+                    false,
+                    &state.raw_compositor,
+                    &qh,
+                    &mut None,
+                )?;
+                assert_eq!(n.committed_origin, (100, 100));
+                assert_eq!(view.scene.facing(), initial_facing);
+                n.frame_pending = false;
+                // Reserve three deliberately active, unattached fixture slots.
+                // This exercises real preflight without waiting for buffer releases.
+                let old_buffers = std::mem::take(&mut n.sprite_buffers);
+                let physical = n
+                    .sprite_scaling
+                    .state
+                    .plan(view.scene.sprite_size())
+                    .unwrap()
+                    .physical_size();
+                for _ in 0..3 {
+                    let slot =
+                        available_buffer(&mut n.pool, &mut n.sprite_buffers, physical)?.unwrap();
+                    n.sprite_buffers[slot].buffer.activate()?;
+                }
+                assert!(!n.present(&mut view.scene, &state.raw_compositor, &qh, now)?);
+                assert_eq!(view.scene.facing(), initial_facing);
+                assert_eq!(n.committed_origin, (100, 100));
+                let last_alpha = n.alpha_input.as_ref().unwrap().id();
+                n.frame_pending = true;
+                n.pointer_input(&mut view.scene, 1, &release, (30.0, 10.0), now);
+                assert!(!view.scene.drag_active());
+                assert!(!n.input_captured && !n.gesture.held());
+                assert_eq!(
+                    n.alpha_input.as_ref().unwrap().id(),
+                    last_alpha,
+                    "restore the visible frame's alpha, not a new unsubmitted base frame"
+                );
+                assert!(
+                    n.frame_pending,
+                    "input-only restoration must not alter frame bookkeeping"
+                );
+                n.frame_pending = false;
+                assert_eq!(n.origin, n.committed_origin);
+                for slot in &n.sprite_buffers {
+                    slot.buffer.deactivate()?;
+                }
+                n.sprite_buffers = old_buffers;
+                n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), now);
+                n.pointer_input(&mut view.scene, 1, &motion, (30.0, 10.0), now);
+                n.present(&mut view.scene, &state.raw_compositor, &qh, now)?;
+                assert_eq!(n.committed_origin, (120, 100));
+                assert_eq!(view.scene.facing(), Facing::Right);
+            }
+            let first = assert_sprite_pose(&mut state, id, &[Animation::RunningRight]);
+            state
+                .views
+                .get_mut(id)
+                .unwrap()
+                .scene
+                .tick(now + Duration::from_millis(150));
+            let next = assert_sprite_pose(&mut state, id, &[Animation::RunningRight]);
+            assert_ne!(
+                first, next,
+                "constant pointer must keep the running clip advancing"
+            );
+            {
+                let scene = &mut state.views.get_mut(id).unwrap().scene;
+                scene.set_paused(true, now + Duration::from_millis(150));
+                scene.tick(now + Duration::from_millis(150));
+            }
+            let frozen = assert_sprite_pose(&mut state, id, &[Animation::RunningRight]);
+            state
+                .views
+                .get_mut(id)
+                .unwrap()
+                .scene
+                .tick(now + Duration::from_millis(155));
+            assert_eq!(
+                frozen,
+                assert_sprite_pose(&mut state, id, &[Animation::RunningRight])
+            );
+            state
+                .views
+                .get_mut(id)
+                .unwrap()
+                .scene
+                .set_paused(false, now + Duration::from_millis(155));
+            assert_eq!(
+                frozen,
+                assert_sprite_pose(&mut state, id, &[Animation::RunningRight])
+            );
+            {
+                let view = state.views.get_mut(id).unwrap();
+                let n = view.native.as_mut().unwrap();
+                let at = now + Duration::from_millis(150);
+                n.pointer_input(&mut view.scene, 1, &motion, (0.0, 10.0), at);
+                n.present(&mut view.scene, &state.raw_compositor, &qh, at)?;
+                assert_eq!(view.scene.facing(), Facing::Left);
+            }
+            assert_sprite_pose(&mut state, id, &[Animation::RunningLeft]);
+            {
+                let view = state.views.get_mut(id).unwrap();
+                let n = view.native.as_mut().unwrap();
+                n.pointer_input(
+                    &mut view.scene,
+                    1,
+                    &motion,
+                    (30.0, 10.0),
+                    now + Duration::from_millis(160),
+                );
+                let committed = n.committed_origin;
+                n.pointer_input(
+                    &mut view.scene,
+                    1,
+                    &release,
+                    (30.0, 10.0),
+                    now + Duration::from_millis(160),
+                );
+                assert!(!view.scene.drag_active());
+                assert_eq!(n.origin, committed, "release drops unsubmitted reversal");
+                assert_eq!(view.scene.facing(), Facing::Left);
+            }
+            assert_sprite_pose(
+                &mut state,
+                id,
+                &[if id == "drag-test" {
+                    Animation::Waiting
+                } else {
+                    Animation::RunningLeft
+                }],
+            );
+            // Paused-before-drag moves the surface and heading but never creates a run pose.
+            {
+                let view = state.views.get_mut(id).unwrap();
+                let n = view.native.as_mut().unwrap();
+                let at = now + Duration::from_millis(170);
+                view.scene.set_paused(true, at);
+                n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), at);
+                n.pointer_input(&mut view.scene, 1, &motion, (30.0, 10.0), at);
+                n.present(&mut view.scene, &state.raw_compositor, &qh, at)?;
+                assert_eq!(view.scene.facing(), Facing::Right);
+            }
+            assert_sprite_pose(
+                &mut state,
+                id,
+                &[if id == "drag-test" {
+                    Animation::Waiting
+                } else {
+                    Animation::RunningLeft
+                }],
+            );
+            state.open_popup(id, (1.0, 1.0), 5, &qh)?;
+            assert!(!state.views[id].scene.drag_active());
+            assert!(!state.views[id].native.as_ref().unwrap().input_captured);
+            state.dismiss_popups();
+            {
+                let view = state.views.get_mut(id).unwrap();
+                let n = view.native.as_mut().unwrap();
+                for cancellation in [
+                    PointerEventKind::Leave { serial: 0 },
+                    PointerEventKind::Motion { time: 0 },
+                ] {
+                    n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), now);
+                    n.pointer_input(&mut view.scene, 1, &motion, (30.0, 10.0), now);
+                    assert!(view.scene.drag_active());
+                    let position = if matches!(cancellation, PointerEventKind::Motion { .. }) {
+                        (f64::NAN, 0.0)
+                    } else {
+                        (30.0, 10.0)
+                    };
+                    n.pointer_input(&mut view.scene, 1, &cancellation, position, now);
+                    assert!(!view.scene.drag_active());
+                    assert!(!n.input_captured);
+                    assert_eq!(n.origin, n.committed_origin);
+                }
+                n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), now);
+                n.pointer_input(&mut view.scene, 1, &motion, (30.0, 10.0), now);
+                let output = n.output_size;
+                let changed = output.map(|(w, h)| (w + 1, h));
+                n.update_output_size(&mut view.scene, changed, now);
+                assert!(!view.scene.drag_active());
+                n.update_output_size(&mut view.scene, output, now);
+            }
+            pump_until(&mut state, &connection, &mut event_loop, &qh, |s| {
+                !s.views[id].native.as_ref().unwrap().frame_pending
+            })?;
+            {
+                let view = state.views.get_mut(id).unwrap();
+                let n = view.native.as_mut().unwrap();
+                n.origin = (0, 0);
+                n.layout_dirty = true;
+                n.present(&mut view.scene, &state.raw_compositor, &qh, now)?;
+                view.scene.set_paused(false, now);
+                let facing = view.scene.facing();
+                n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), now);
+                n.pointer_input(&mut view.scene, 1, &motion, (-20.0, 10.0), now);
+                assert!(view.scene.drag_active());
+                n.present(&mut view.scene, &state.raw_compositor, &qh, now)?;
+                assert_eq!(n.committed_origin, (0, 0));
+                assert_eq!(view.scene.facing(), facing);
+                n.pointer_input(&mut view.scene, 1, &release, (-20.0, 10.0), now);
+                assert!(!view.scene.drag_active());
+            }
+            assert_sprite_pose(
+                &mut state,
+                id,
+                &[if id == "drag-test" {
+                    Animation::Waiting
+                } else {
+                    Animation::RunningLeft
+                }],
+            );
+        }
+        pump_until(&mut state, &connection, &mut event_loop, &qh, |s| {
+            !s.views["drag-test"].native.as_ref().unwrap().frame_pending
+        })?;
+        let committed = defer_corner_origin(&mut state, "drag-test")?;
+        {
+            let view = state.views.get_mut("drag-test").unwrap();
+            let n = view.native.as_mut().unwrap();
+            let now = Instant::now();
+            n.pointer_input(&mut view.scene, 1, &press, (10.0, 10.0), now);
+            assert_eq!(
+                n.origin, committed,
+                "press discards only the unsubmitted corner step"
+            );
+            assert!(n.travel.is_some() && view.scene.corner_active());
+            n.advance_corner(&mut view.scene, now + Duration::from_secs(1), false);
+            assert_eq!(
+                n.origin, committed,
+                "held click suspends but does not cancel travel"
+            );
+            let released = now + Duration::from_secs(2);
+            n.pointer_input(&mut view.scene, 1, &release, (10.0, 10.0), released);
+            assert!(!n.input_captured && !view.scene.drag_active());
+            assert!(n.travel.is_some() && view.scene.corner_active());
+            n.buffers_blocked = false;
+            n.advance_corner(&mut view.scene, released, false);
+            assert_eq!(
+                n.origin, committed,
+                "release rebases the corner clock without held-time debt"
+            );
+            n.cancel_corner(&mut view.scene, released);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1495,7 +2403,7 @@ mod tests {
             if let Some(n) = &mut view.native
                 && n.configured
             {
-                n.present(&mut view.scene, &state.raw_compositor, &qh)?;
+                n.present(&mut view.scene, &state.raw_compositor, &qh, Instant::now())?;
                 break;
             }
             ensure!(Instant::now() < limit, "test parent configure timeout");
@@ -2367,7 +3275,7 @@ mod tests {
                 let sprite = view.scene.sprite_size();
                 n.origin = clamp_origin((output.0 / 2, output.1 / 2), Some(output), sprite);
                 n.layout_dirty = true;
-                n.present(&mut view.scene, &state.raw_compositor, &qh)?;
+                n.present(&mut view.scene, &state.raw_compositor, &qh, Instant::now())?;
                 let target = corner
                     .target(
                         crate::corner::Area {

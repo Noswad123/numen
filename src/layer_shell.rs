@@ -236,7 +236,7 @@ impl Prepared {
                 },
                 !options.empty,
                 FamiliarSettings {
-                    sprite_scale: options.sprite_scale.into(),
+                    sprite_scale: options.sprite_scale,
                     font_size: options.font_size.into(),
                     bubble_duration: options.bubble_duration.as_secs_f64(),
                 },
@@ -337,6 +337,7 @@ impl Prepared {
                         Ok(true) => {}
                         Err(error) => {
                             warn!(familiar = %view.scene.id, %error, "Layer rendering failed");
+                            native.finish_drag(&mut view.scene, now);
                             native.cancel_corner(&mut view.scene, now);
                             fail_view(&mut view.failed, state.control.is_some(), error)?;
                             view.native = None;
@@ -499,7 +500,7 @@ impl State {
             self.typeface.as_ref().map(Typeface::fork),
         );
         let settings = settings.unwrap_or_else(|| FamiliarSettings {
-            sprite_scale: scene.options.sprite_scale.into(),
+            sprite_scale: scene.options.sprite_scale,
             font_size: scene.options.font_size.into(),
             bubble_duration: scene.options.bubble_duration.as_secs_f64(),
         });
@@ -542,6 +543,7 @@ impl State {
             let view = self.views.get_mut(&familiar.id).unwrap();
             if view.settings.sprite_scale != familiar.settings.sprite_scale {
                 if let Some(n) = &mut view.native {
+                    n.finish_drag(&mut view.scene, now);
                     n.cancel_corner(&mut view.scene, now);
                 } else {
                     view.scene.finish_corner(now);
@@ -575,6 +577,9 @@ impl State {
             if view.native.is_none() && view.scene.corner_active() {
                 view.scene.finish_corner(now);
             }
+            if view.native.is_none() {
+                view.scene.finish_drag(now);
+            }
             if view.failed {
                 continue;
             }
@@ -583,6 +588,10 @@ impl State {
                 .as_ref()
                 .is_some_and(|n| !outputs.contains(&n.output))
             {
+                view.native
+                    .as_mut()
+                    .unwrap()
+                    .finish_drag(&mut view.scene, now);
                 view.native
                     .as_mut()
                     .unwrap()
@@ -670,6 +679,11 @@ impl State {
                 bubble_visible: false,
                 bubble_layout: None,
                 input_rectangles: 0,
+                alpha_input: None,
+                full_input: None,
+                input_captured: false,
+                #[cfg(test)]
+                alpha_rectangles: Vec::new(),
                 gesture: Gesture::default(),
             });
             info!(familiar = %view.scene.id, character = view.scene.character.id,
@@ -764,12 +778,23 @@ struct Native {
     bubble_visible: bool,
     bubble_layout: Option<BubbleLayout>,
     input_rectangles: usize,
+    alpha_input: Option<wl_region::WlRegion>,
+    full_input: Option<wl_region::WlRegion>,
+    input_captured: bool,
+    #[cfg(test)]
+    alpha_rectangles: Vec<(i32, i32, i32, i32)>,
     gesture: Gesture,
 }
 
 impl Drop for Native {
     fn drop(&mut self) {
         self.popup = None;
+        if let Some(region) = self.alpha_input.take() {
+            region.destroy();
+        }
+        if let Some(region) = self.full_input.take() {
+            region.destroy();
+        }
         self.bubble_scaling.destroy();
         self.subsurface.destroy();
         self.child.destroy();
@@ -778,6 +803,84 @@ impl Drop for Native {
 }
 
 impl Native {
+    fn finish_drag(&mut self, scene: &mut FamiliarScene, now: Instant) {
+        if self.gesture.held() || self.input_captured {
+            self.suspend_corner(now);
+        }
+        if scene.drag_active() {
+            if self.origin != self.committed_origin {
+                self.origin = self.committed_origin;
+                self.layout_dirty = true;
+            }
+            scene.finish_drag(now);
+        }
+        self.gesture = Gesture::default();
+        if self.input_captured {
+            self.layer
+                .wl_surface()
+                .set_input_region(self.alpha_input.as_ref());
+            self.layer.commit();
+            self.input_captured = false;
+        }
+    }
+
+    fn pointer_input(
+        &mut self,
+        scene: &mut FamiliarScene,
+        pointer: u32,
+        kind: &PointerEventKind,
+        position: (f64, f64),
+        now: Instant,
+    ) {
+        let owned = self.gesture.owns_pointer(pointer);
+        if !position.0.is_finite() || !position.1.is_finite() {
+            if owned {
+                self.finish_drag(scene, now);
+            }
+            return;
+        }
+        let was_held = self.gesture.held();
+        let was_dragging = self.gesture.is_dragging();
+        let (origin, reveal) = pointer_gesture(
+            &mut self.gesture,
+            pointer,
+            kind,
+            position,
+            self.committed_origin,
+        );
+        if !was_held && self.gesture.held() {
+            self.suspend_corner(now);
+            // Layer-shell may not retain an implicit grab outside painted alpha.
+            // Capture only this sprite cell while its left button is held.
+            if let Some(region) = &self.full_input {
+                self.layer.wl_surface().set_input_region(Some(region));
+                self.layer.commit();
+                self.input_captured = true;
+            }
+        }
+        if let Some(origin) = origin {
+            if !was_dragging {
+                self.cancel_corner(scene, now);
+                scene.begin_drag(
+                    crate::motion::Point {
+                        x: f64::from(self.committed_origin.0),
+                        y: f64::from(self.committed_origin.1),
+                    },
+                    1.0,
+                    now,
+                );
+            }
+            self.origin = clamp_origin(origin, self.output_size, scene.sprite_size());
+            self.layout_dirty = true;
+        }
+        if owned && !self.gesture.owns_pointer(pointer) {
+            self.finish_drag(scene, now);
+        }
+        if reveal {
+            scene.reveal(now);
+        }
+    }
+
     fn sync_density_hints(&mut self) {
         let density = Some(self.sprite_scaling.state.requested_density());
         self.bubble_scaling.state.inherit_density(density);
@@ -802,6 +905,7 @@ impl Native {
         now: Instant,
         corner: crate::corner::Corner,
     ) -> Result<()> {
+        self.finish_drag(scene, now);
         let output = self.output_size.context("output dimensions unavailable")?;
         self.travel = Some(
             travel::CornerTravel::new(
@@ -846,6 +950,7 @@ impl Native {
         if self.output_size == size {
             return;
         }
+        self.finish_drag(scene, now);
         self.cancel_corner(scene, now);
         self.popup = None;
         self.output_size = size;
@@ -855,6 +960,7 @@ impl Native {
     }
 
     fn advance_corner(&mut self, scene: &mut FamiliarScene, now: Instant, held: bool) {
+        let held = held || self.gesture.held();
         if held || scene.options.paused {
             self.suspend_corner(now);
         }
@@ -906,7 +1012,7 @@ impl Native {
         self.advance_corner(scene, now, held);
         earliest(deadline, scene.tick(now));
         let ready = if self.configured && !self.frame_pending {
-            let ready = self.present(scene, compositor, qh)?;
+            let ready = self.present(scene, compositor, qh, now)?;
             self.buffers_blocked = !ready;
             ready
         } else {
@@ -914,6 +1020,7 @@ impl Native {
         };
         if ready
             && !held
+            && !self.gesture.held()
             && !scene.options.paused
             && self.configured
             && !self.frame_pending
@@ -930,9 +1037,15 @@ impl Native {
         scene: &mut FamiliarScene,
         compositor: &wl_compositor::WlCompositor,
         qh: &QueueHandle<State>,
+        now: Instant,
     ) -> Result<bool> {
         let size = scene.sprite_size();
+        if self.sprite_size != size {
+            self.finish_drag(scene, now);
+        }
         let origin = clamp_origin(self.origin, self.output_size, size);
+        self.layout_dirty |= self.origin != origin;
+        self.origin = origin;
         let preferred_bubble = scene.bubble_size();
         let layout = bubble_layout::layout(
             origin,
@@ -963,7 +1076,8 @@ impl Native {
         if resized || self.origin != self.committed_origin {
             self.popup = None;
         }
-        let sprite_dirty = scene.sprite_dirty || resized || sprite_density_changed;
+        let pending_drag = scene.drag_active() && origin != self.committed_origin;
+        let sprite_dirty = scene.sprite_dirty || resized || sprite_density_changed || pending_drag;
         let bubble_dirty = scene.bubble_dirty
             || self.layout_dirty
             || resized
@@ -1000,8 +1114,26 @@ impl Native {
         } else {
             None
         };
+        // All required slots are available: this clamped margin and its pose
+        // will be submitted in the same synchronized parent commit.
+        if pending_drag {
+            scene.observe_drag(
+                crate::motion::Point {
+                    x: f64::from(origin.0),
+                    y: f64::from(origin.1),
+                },
+                1.0,
+                now,
+            );
+        }
         let parent = self.layer.wl_surface();
         if resized {
+            if let Some(region) = self.full_input.take() {
+                region.destroy();
+            }
+            let region = compositor.create_region(qh, ());
+            region.add(0, 0, size.0 as i32, size.1 as i32);
+            self.full_input = Some(region);
             self.layer.set_size(size.0, size.1);
             self.origin = origin;
             self.layout_dirty = true;
@@ -1016,16 +1148,11 @@ impl Native {
                 layout.origin.1 - self.origin.1,
             );
         }
+        let mut sprite_input = None;
         if let Some(index) = sprite_slot {
             let rgba = scene.render_sprite_raster(sprite_spec);
-            let region = compositor.create_region(qh, ());
             let rectangles = input_rectangles(&rgba, sprite_spec);
-            self.input_rectangles = rectangles.len();
-            for (x, y, w, h) in rectangles {
-                region.add(x, y, w, h);
-            }
-            parent.set_input_region(Some(&region));
-            region.destroy();
+            sprite_input = Some(rectangles);
             let buffer = &self.sprite_buffers[index].buffer;
             write_argb(
                 &rgba,
@@ -1051,6 +1178,27 @@ impl Native {
                 scene.bubble_dirty = false;
             }
             self.child.commit();
+        }
+        // Keep the latest painted alpha snapshot even while held input uses the
+        // sprite rectangle. Restoration needs neither a buffer nor a frame slot.
+        if let Some(rectangles) = sprite_input {
+            let region = compositor.create_region(qh, ());
+            self.input_rectangles = rectangles.len();
+            #[cfg(test)]
+            {
+                self.alpha_rectangles.clone_from(&rectangles);
+            }
+            for (x, y, w, h) in rectangles {
+                region.add(x, y, w, h);
+            }
+            parent.set_input_region(if self.input_captured {
+                self.full_input.as_ref()
+            } else {
+                Some(&region)
+            });
+            if let Some(old) = self.alpha_input.replace(region) {
+                old.destroy();
+            }
         }
         parent.frame(qh, parent.clone());
         self.frame_pending = true;
@@ -1160,6 +1308,7 @@ impl LayerShellHandler for State {
                 .is_some_and(|n| n.layer.wl_surface() == layer.wl_surface())
             {
                 let mut n = view.native.take().unwrap();
+                n.finish_drag(&mut view.scene, Instant::now());
                 n.cancel_corner(&mut view.scene, Instant::now());
                 let retry_at = Instant::now() + Duration::from_secs(1);
                 view.rejected_outputs.push((n.output.clone(), retry_at));
@@ -1226,6 +1375,10 @@ impl OutputHandler for State {
     ) {
         for view in self.views.values_mut() {
             if view.native.as_ref().is_some_and(|n| n.output == output) {
+                view.native
+                    .as_mut()
+                    .unwrap()
+                    .finish_drag(&mut view.scene, Instant::now());
                 view.native
                     .as_mut()
                     .unwrap()
@@ -1297,8 +1450,11 @@ impl State {
                     {
                         n.popup = None;
                     }
-                    n.gesture
-                        .cancel(pointer.themed.pointer().id().protocol_id());
+                    if n.gesture
+                        .owns_pointer(pointer.themed.pointer().id().protocol_id())
+                    {
+                        n.finish_drag(&mut view.scene, Instant::now());
+                    }
                 }
             }
         }
@@ -1375,25 +1531,20 @@ impl PointerHandler for State {
                 continue;
             };
             let n = view.native.as_mut().unwrap();
+            let now = Instant::now();
             if !event.position.0.is_finite() || !event.position.1.is_finite() {
-                n.gesture.cancel(pointer_id);
+                if n.gesture.owns_pointer(pointer_id) {
+                    n.finish_drag(&mut view.scene, now);
+                }
                 continue;
             }
-            let (origin, reveal) = pointer_gesture(
-                &mut n.gesture,
+            n.pointer_input(
+                &mut view.scene,
                 pointer_id,
                 &event.kind,
                 event.position,
-                n.committed_origin,
+                now,
             );
-            if let Some(origin) = origin {
-                n.cancel_corner(&mut view.scene, Instant::now());
-                n.origin = clamp_origin(origin, n.output_size, view.scene.sprite_size());
-                n.layout_dirty = true;
-            }
-            if reveal {
-                view.scene.reveal(Instant::now());
-            }
             match event.kind {
                 PointerEventKind::Press { button: 0x112, .. } => {
                     view.scene.toggle_pause(Instant::now())
@@ -1401,6 +1552,7 @@ impl PointerHandler for State {
                 PointerEventKind::Press { button: 275, .. }
                     if view.scene.options.manual || view.scene.options.demo =>
                 {
+                    n.finish_drag(&mut view.scene, now);
                     n.cancel_corner(&mut view.scene, Instant::now());
                     view.scene.cycle(Instant::now())
                 }

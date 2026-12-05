@@ -45,9 +45,10 @@ Glyphs rasterize at `font_size × physical scene scale` with grayscale coverage
 alpha-blended onto ivory. Wrapping/clipping measures actual widths and uses
 U+2026 `…`, with up to three summary lines depending on line height and available
 space. Larger font sizes can reduce visible lines without resizing the sprite.
-The native window starts with a 96 × 104 logical sprite-only canvas, expands to
-384 × 248 on reveal (half-size sprite at `(144, 144)`), and shrinks back on hide;
-there is no full hidden bubble input area. `--sprite-scale 1` restores the native
+The native window starts with a 135 × 146 logical sprite-only canvas, expands to
+384 × 290 on reveal (default sprite scale 0.7, origin `(124.8, 144)`), and shrinks back on hide;
+there is no full hidden bubble input area. Small (`--sprite-scale 0.5`) retains
+96 × 104 hidden / 384 × 248 revealed geometry. `--sprite-scale 1` restores the native
 192 × 208 character and 384 × 352 revealed canvas without changing text size.
 The whole-scene `--scale` default remains 1.5. Only the sprite is nearest-resampled,
 not text or the whole canvas.

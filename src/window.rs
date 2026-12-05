@@ -27,6 +27,7 @@ use crate::context_menu::{self, Action, AttachmentContext, ChatChoice};
 use crate::corner;
 use crate::diagnostics::{RuntimeDiagnostics, ShortcutReason, ShortcutState, ShortcutStatus};
 use crate::display::{LiveDisplay, Mailbox};
+use crate::drag_locomotion::DragLocomotion;
 use crate::hotkey::{GlobalHotkey, Shortcut};
 use crate::ipc::{FamiliarControl, FamiliarTargetSnapshot, RuntimeBinding, Server};
 #[cfg(test)]
@@ -46,6 +47,8 @@ const DEMO_INTERVAL: Duration = Duration::from_secs(3);
 #[path = "window_platform.rs"]
 mod platform;
 use platform::DesktopBackend;
+#[path = "drag_pointer.rs"]
+mod drag_pointer;
 
 #[derive(Default)]
 struct ClickGesture {
@@ -284,7 +287,7 @@ fn unbound_attachment() -> AttachmentBinding {
 
 fn familiar_settings(options: &RunOptions) -> FamiliarSettings {
     FamiliarSettings {
-        sprite_scale: f64::from(options.sprite_scale),
+        sprite_scale: options.sprite_scale,
         font_size: f64::from(options.font_size),
         bubble_duration: options.bubble_duration.as_secs_f64(),
     }
@@ -672,6 +675,11 @@ struct FamiliarView {
     window: Option<Arc<Window>>,
     atlas: Arc<SpriteAtlas>,
     player: Player,
+    drag_locomotion: DragLocomotion,
+    drag_pointer: Option<drag_pointer::Reader>,
+    manual_drag: Option<drag_pointer::ManualDragSession>,
+    drag_observation: Option<(Point, f64)>,
+    drag_moved: bool,
     facing: Facing,
     selection_index: usize,
     options: RunOptions,
@@ -829,7 +837,7 @@ impl FamiliarView {
     fn capture_placement(&mut self, now: Instant) {
         let window = self.window.clone();
         let show = self.bubble_visible;
-        let scale = self.options.sprite_scale;
+        let scale = self.options.render_sprite_scale();
         self.capture_placement_with(now, || {
             let window = window?;
             if !DesktopBackend::for_window(&window).absolute_position() {
@@ -860,6 +868,9 @@ impl FamiliarView {
         geometry: impl FnOnce() -> Option<Placement>,
     ) {
         if !self.gesture.held || !self.gesture.native_drag_active {
+            return;
+        }
+        if self.drag_locomotion.active() && !self.drag_moved {
             return;
         }
         let Some(binding) = self.drag_binding.take() else {
@@ -969,7 +980,7 @@ impl FamiliarView {
             geometry.0,
             backing,
             self.bubble_visible,
-            self.options.sprite_scale,
+            self.options.render_sprite_scale(),
             &monitors,
         );
         if let Some(origin) = restore.correction(now, geometry, origin) {
@@ -979,13 +990,13 @@ impl FamiliarView {
             self.hidden_position = if self.bubble_visible {
                 let hidden_size = layout_size(
                     false,
-                    self.options.sprite_scale,
+                    self.options.render_sprite_scale(),
                     self.options.scale * backing,
                 );
                 Some(resized_position(
                     LogicalPosition::new(origin.x, origin.y).to_physical::<i32>(backing),
-                    (geometry.0, true, self.options.sprite_scale),
-                    (hidden_size, false, self.options.sprite_scale),
+                    (geometry.0, true, self.options.render_sprite_scale()),
+                    (hidden_size, false, self.options.render_sprite_scale()),
                 ))
             } else {
                 None
@@ -1024,6 +1035,11 @@ impl FamiliarView {
             pixels: None,
             window: None,
             player: Player::new(options.animation),
+            drag_locomotion: DragLocomotion::default(),
+            drag_pointer: None,
+            manual_drag: None,
+            drag_observation: None,
+            drag_moved: false,
             selection_index: Animation::ALL
                 .iter()
                 .position(|&a| a == options.animation)
@@ -1086,14 +1102,14 @@ impl FamiliarView {
         let sprite_scale = settings.sprite_scale as f32;
         let font_size = settings.font_size as f32;
         let duration = Duration::from_secs_f64(settings.bubble_duration);
-        let old_scale = self.options.sprite_scale;
+        let old_scale = self.options.render_sprite_scale();
         let layout_changed = old_scale != sprite_scale;
         if layout_changed && matches!(self.navigation, Some(Navigation::Corner { .. })) {
             self.cancel_navigation("corner sprite scale changed");
         }
         let paint_changed = layout_changed || self.options.font_size != font_size;
         let changed = paint_changed || self.options.bubble_duration != duration;
-        self.options.sprite_scale = sprite_scale;
+        self.options.sprite_scale = settings.sprite_scale;
         self.options.font_size = font_size;
         self.options.bubble_duration = duration;
         self.visibility.set_duration(duration);
@@ -1125,12 +1141,12 @@ impl FamiliarView {
     ) -> Result<()> {
         self.renderer = Some(
             bubble::Renderer::new(typeface, self.options.font_size)
-                .with_sprite_scale(self.options.sprite_scale),
+                .with_sprite_scale(self.options.render_sprite_scale()),
         );
         self.visibility.expire(Instant::now());
         self.bubble_visible = self.visibility.visible(Instant::now());
         let (canvas_width, canvas_height) =
-            bubble::dimensions(self.bubble_visible, self.options.sprite_scale);
+            bubble::dimensions(self.bubble_visible, self.options.render_sprite_scale());
         let attributes = Window::default_attributes()
             .with_title(self.title(&self.latest_view))
             .with_inner_size(LogicalSize::new(
@@ -1213,6 +1229,7 @@ impl FamiliarView {
         self.clear_placement_intent();
         self.gesture.clear();
         self.drag_start = None;
+        self.finish_drag_pose();
         self.menu_open = false;
         self.cancel_navigation("view failed");
         self.error = Some(error);
@@ -1224,6 +1241,7 @@ impl FamiliarView {
         info!(familiar = %self.id, "Close familiar requested");
         self.gesture.clear();
         self.drag_start = None;
+        self.finish_drag_pose();
         self.cancel_navigation("close requested");
         if self.focus_control.is_some() {
             self.close_requested = true;
@@ -1233,7 +1251,9 @@ impl FamiliarView {
     }
 
     fn select(&mut self, animation: Animation) {
-        self.set_facing(selected_facing(animation, self.facing));
+        if !self.drag_locomotion.active() {
+            self.set_facing(selected_facing(animation, self.facing));
+        }
         self.scene_dirty = true;
         self.player.select(animation);
         self.selection_index = Animation::ALL
@@ -1339,6 +1359,7 @@ impl FamiliarView {
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         self.last_tick = Instant::now();
+        self.drag_locomotion.rebase(self.last_tick);
         self.resume_navigation(self.last_tick);
         self.next_demo = self.last_tick + DEMO_INTERVAL;
         info!(paused, "Animation pause changed");
@@ -1359,14 +1380,20 @@ impl FamiliarView {
     }
 
     fn end_interaction(&mut self, now: Instant) {
+        self.finish_drag_pose();
         self.drag_binding = None;
         self.gesture.finish();
         self.drag_start = None;
         self.last_tick = now;
+        if self.options.demo {
+            self.next_demo = now + DEMO_INTERVAL;
+        }
         self.resume_navigation(now);
     }
 
     fn release_click(&mut self, now: Instant) -> Option<PhysicalPosition<f64>> {
+        self.sample_drag_pointer(now);
+        self.observe_drag_window(now);
         self.capture_placement(now);
         let position = self.gesture.release();
         // Preserve the captured local coordinate across the root's snapshot drain.
@@ -1396,6 +1423,7 @@ impl FamiliarView {
     }
 
     fn poll_interaction(&mut self, now: Instant, button_down: bool) {
+        // The caller samples final actual placement before reporting physical up.
         if self.gesture.held && !button_down && self.gesture.native_drag_active {
             self.capture_placement(now);
         }
@@ -1404,11 +1432,198 @@ impl FamiliarView {
         }
     }
 
+    fn focus_lost(&mut self, now: Instant, button_down: Option<bool>) {
+        self.gesture.cancel_click();
+        // Native WM keyboard grabs can cause focus-out during an ongoing drag.
+        // Pending snapshots are not releases, on either observable backend.
+        if button_down == Some(false) {
+            self.poll_interaction(now, false);
+        }
+    }
+
     fn commit_drag(&mut self) {
         self.cancel_restore_for_user_intent();
         self.gesture.native_drag_active = true;
         self.cancel_navigation("native drag");
         self.hidden_position = None;
+        let now = Instant::now();
+        self.last_tick = now;
+        if let Some((position, units)) = self.drag_window_position() {
+            self.begin_drag_pose(position, units, now);
+        }
+    }
+
+    fn drag_window_position(&self) -> Option<(Point, f64)> {
+        let window = self.window.as_ref()?;
+        if !DesktopBackend::for_window(window).absolute_position() {
+            return None;
+        }
+        let position = window.outer_position().ok()?;
+        let backing = window.scale_factor();
+        if !backing.is_finite() || backing <= 0.0 {
+            return None;
+        }
+        if cfg!(target_os = "macos") {
+            let position = position.to_logical::<f64>(backing);
+            Some((
+                Point {
+                    x: position.x,
+                    y: position.y,
+                },
+                1.0,
+            ))
+        } else {
+            Some((
+                Point {
+                    x: f64::from(position.x),
+                    y: f64::from(position.y),
+                },
+                backing,
+            ))
+        }
+    }
+
+    fn begin_drag_pose(&mut self, position: Point, units: f64, now: Instant) {
+        self.drag_locomotion
+            .begin(position, units, self.facing, now);
+        self.drag_observation = Some((position, units));
+        self.drag_moved = false;
+    }
+
+    fn observe_drag_pose(&mut self, position: Point, units: f64, now: Instant) {
+        if !self.drag_locomotion.active() {
+            return;
+        }
+        if let Some((previous, previous_units)) = self.drag_observation {
+            self.drag_moved |= previous_units == units && previous != position;
+        }
+        self.drag_observation = Some((position, units));
+        let change = self
+            .drag_locomotion
+            .observe(position, units, now, self.paused);
+        if let Some(facing) = change.facing {
+            self.set_facing(facing);
+        }
+        if change.dirty {
+            self.scene_dirty = true;
+            self.raster = None;
+        }
+    }
+
+    fn observe_drag_window(&mut self, now: Instant) {
+        if self.drag_locomotion.active() {
+            if let Some((position, units)) = self.drag_window_position() {
+                self.observe_drag_pose(position, units, now);
+            } else {
+                warn!(familiar = %self.id, "User drag lost observable window placement");
+                self.end_interaction(now);
+            }
+        }
+    }
+
+    fn start_user_drag(&mut self, now: Instant) -> Result<()> {
+        let window = self.window.clone().context("Drag window disappeared")?;
+        let baseline = self
+            .drag_window_position()
+            .context("Drag window position is unavailable")?;
+        let reader = drag_pointer::Reader::new();
+        let (reader, session) = if cfg!(target_os = "macos") {
+            let start = self
+                .drag_start
+                .take()
+                .context("No captured original drag press")?;
+            start.validate(&window)?;
+            let reader = reader?;
+            let snapshot = reader.snapshot()?.context("Drag pointer is unavailable")?;
+            anyhow::ensure!(
+                snapshot.down && snapshot.kind == drag_pointer::PositionKind::Logical,
+                "Left mouse button is no longer pressed"
+            );
+            let session = drag_pointer::ManualDragSession::new(snapshot.position, baseline.0);
+            (reader, Some(session))
+        } else {
+            // Preserve WM move/tiling policy on X11. The private reader observes
+            // physical release only; it never injects input or drives pursuit.
+            window.drag_window()?;
+            match reader {
+                Ok(reader) => (reader, None),
+                Err(error) => {
+                    warn!(%error, "Native WM drag continues without reliable drag observation");
+                    self.cancel_navigation("unobserved native drag");
+                    self.hidden_position = None;
+                    self.end_interaction(now);
+                    return Ok(());
+                }
+            }
+        };
+        self.commit_drag();
+        self.begin_drag_pose(baseline.0, baseline.1, now);
+        self.manual_drag = session;
+        self.drag_pointer = Some(reader);
+        Ok(())
+    }
+
+    fn finish_drag_pose(&mut self) {
+        if self.drag_locomotion.end() {
+            self.scene_dirty = true;
+            self.raster = None;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        self.manual_drag = None;
+        self.drag_pointer = None;
+        self.drag_observation = None;
+        self.drag_moved = false;
+    }
+
+    // A final physical-up snapshot still contributes its placement before capture.
+    fn sample_drag_pointer(&mut self, now: Instant) -> Option<bool> {
+        let snapshot = match self.drag_pointer.as_ref()?.snapshot() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return None,
+            Err(error) => {
+                warn!(%error, "User drag pointer observation failed");
+                self.observe_drag_window(now);
+                self.end_interaction(now);
+                return Some(false);
+            }
+        };
+        if snapshot.kind == drag_pointer::PositionKind::Logical
+            && let Some(session) = &self.manual_drag
+            && let Some(window) = &self.window
+        {
+            let position = session.placement(snapshot.position);
+            window.set_outer_position(LogicalPosition::new(position.x, position.y));
+        }
+        self.observe_drag_window(now);
+        Some(snapshot.down)
+    }
+
+    fn effective_pose(&self) -> (Animation, usize) {
+        self.drag_locomotion
+            .pose()
+            .unwrap_or((self.player.animation(), self.player.frame_index()))
+    }
+
+    fn tick_drag_visual(&mut self, now: Instant, native_valid: bool) {
+        let elapsed = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        if self.animation_eligible(native_valid) {
+            self.advance_animation(elapsed);
+        }
+        let change = self
+            .drag_locomotion
+            .tick(now, self.paused || !native_valid, &self.atlas);
+        self.scene_dirty |= change.dirty;
+        if change.dirty {
+            self.raster = None;
+        }
+        if self.scene_dirty
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
+        }
     }
 
     fn drawable(&self) -> bool {
@@ -1561,13 +1776,14 @@ impl FamiliarView {
     }
 
     fn raster_key(&self, size: (u32, u32)) -> RasterKey {
+        let (animation, frame) = self.effective_pose();
         RasterKey {
-            animation: self.player.animation(),
-            frame: self.player.frame_index(),
+            animation,
+            frame,
             facing: self.facing,
             size,
             show: self.bubble_visible,
-            sprite_scale: self.options.sprite_scale.to_bits(),
+            sprite_scale: self.options.render_sprite_scale().to_bits(),
         }
     }
 
@@ -1577,7 +1793,7 @@ impl FamiliarView {
             self.raster = Some(CachedRaster::new(
                 key,
                 self.atlas
-                    .frame(self.player.animation(), self.player.frame_index())
+                    .frame(key.animation, key.frame)
                     .with_facing(self.facing),
             ));
         }
@@ -1597,7 +1813,7 @@ impl FamiliarView {
             size,
             backing,
             self.bubble_visible,
-            self.options.sprite_scale,
+            self.options.render_sprite_scale(),
         ) else {
             return PursuitStep::Blocked("invalid window geometry");
         };
@@ -1610,8 +1826,11 @@ impl FamiliarView {
         {
             return PursuitStep::Arrived;
         }
-        let projection =
-            bubble::SpriteProjection::new(size, self.bubble_visible, self.options.sprite_scale);
+        let projection = bubble::SpriteProjection::new(
+            size,
+            self.bubble_visible,
+            self.options.render_sprite_scale(),
+        );
         let (x0, _, x1, _) = projection.bounds;
         let facing = running_facing(
             self.player.animation(),
@@ -1728,7 +1947,7 @@ impl FamiliarView {
         let (x0, y0, x1, y1) = bubble::SpriteProjection::new(
             (size.width, size.height),
             self.bubble_visible,
-            self.options.sprite_scale,
+            self.options.render_sprite_scale(),
         )
         .bounds;
         let Some((display, target)) = corner::random_target(
@@ -1783,7 +2002,7 @@ impl FamiliarView {
         let (x0, y0, x1, y1) = bubble::SpriteProjection::new(
             (size.width, size.height),
             self.bubble_visible,
-            self.options.sprite_scale,
+            self.options.render_sprite_scale(),
         )
         .bounds;
         // Pixel-center rounding can change at both densities during a crossing.
@@ -1811,7 +2030,7 @@ impl FamiliarView {
                 (size.width, size.height),
                 backing,
                 self.bubble_visible,
-                self.options.sprite_scale,
+                self.options.render_sprite_scale(),
             )?;
             Some((
                 origin,
@@ -1876,7 +2095,7 @@ impl FamiliarView {
         self.scene_dirty = true;
         self.raster = None;
         self.bubble_visible = show;
-        self.layout(old_show, self.options.sprite_scale)?;
+        self.layout(old_show, self.options.render_sprite_scale())?;
         info!(familiar = %self.id, visible = show, "Bubble visibility changed");
         Ok(())
     }
@@ -1890,15 +2109,15 @@ impl FamiliarView {
                 .flatten();
             let physical_scale = self.options.scale * window.scale_factor();
             let old_size = window.inner_size().into();
-            let new_size = layout_size(show, self.options.sprite_scale, physical_scale);
+            let new_size = layout_size(show, self.options.render_sprite_scale(), physical_scale);
             let anchored = position.map(|origin| {
                 resized_position(
                     origin,
                     (old_size, old_show, old_scale),
-                    (new_size, show, self.options.sprite_scale),
+                    (new_size, show, self.options.render_sprite_scale()),
                 )
             });
-            if old_scale != self.options.sprite_scale {
+            if old_scale != self.options.render_sprite_scale() {
                 self.hidden_position = self.hidden_position.map(|origin| {
                     resized_position(
                         origin,
@@ -1908,9 +2127,9 @@ impl FamiliarView {
                             old_scale,
                         ),
                         (
-                            layout_size(false, self.options.sprite_scale, physical_scale),
+                            layout_size(false, self.options.render_sprite_scale(), physical_scale),
                             false,
-                            self.options.sprite_scale,
+                            self.options.render_sprite_scale(),
                         ),
                     )
                 });
@@ -1924,7 +2143,7 @@ impl FamiliarView {
                 self.hidden_position.or(anchored)
             };
             let desired = desired.map(|desired| {
-                if (show || old_scale != self.options.sprite_scale)
+                if (show || old_scale != self.options.render_sprite_scale())
                     && let Some(monitor) = window.current_monitor()
                 {
                     return clamp_to_monitor(
@@ -2033,26 +2252,34 @@ impl FamiliarView {
             WindowEvent::CursorMoved { position, .. } => {
                 if self.gesture.moved(
                     position,
-                    context_menu::supported() && context_menu::left_button_down(),
-                ) && let Some(drag_start) = self.drag_start.take()
-                    && let Some(window) = self.window.clone()
+                    if context_menu::supported() {
+                        context_menu::left_button_down()
+                    } else {
+                        self.gesture.held
+                    },
+                ) && let Err(error) = self.start_user_drag(Instant::now())
                 {
-                    match drag_start.start(&window) {
-                        Ok(()) => self.commit_drag(),
-                        Err(error) => {
-                            warn!(%error, "Desktop does not support native window dragging");
-                        }
-                    }
+                    self.drag_start = None;
+                    warn!(%error, "Could not start accepted user drag");
                 }
             }
-            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+            WindowEvent::Focused(false) => {
+                let now = Instant::now();
+                let down = self
+                    .gesture
+                    .native_drag_active
+                    .then(|| self.sample_drag_pointer(now))
+                    .flatten();
+                self.focus_lost(now, down);
+            }
+            WindowEvent::CursorLeft { .. } => {
                 self.gesture.cancel_click();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } if context_menu::supported() => {
+            } if self.gesture.held => {
                 let position = self.release_click(Instant::now());
                 if let Some(position) = position {
                     return self.menu_request(position);
@@ -2075,7 +2302,11 @@ impl FamiliarView {
                 match button {
                     MouseButton::Left => {
                         self.cancel_restore_for_user_intent();
-                        if context_menu::supported() {
+                        if context_menu::supported()
+                            || self.window.as_ref().is_some_and(|window| {
+                                DesktopBackend::for_window(window) == DesktopBackend::X11
+                            })
+                        {
                             if let Some(window) = &self.window {
                                 self.gesture.press(window.scale_factor());
                                 self.drag_binding = self
@@ -2083,13 +2314,18 @@ impl FamiliarView {
                                     .as_ref()
                                     .filter(|preference| preference.writable)
                                     .map(|preference| preference.binding.clone());
-                                self.drag_start = match context_menu::capture_drag(window) {
-                                    Ok(drag_start) => Some(drag_start),
-                                    Err(error) => {
-                                        warn!(%error, "Could not capture native drag press");
-                                        None
-                                    }
-                                };
+                                if context_menu::supported() {
+                                    self.drag_start = match context_menu::capture_drag(window) {
+                                        Ok(drag_start) => Some(drag_start),
+                                        Err(error) => {
+                                            warn!(%error, "Could not capture native drag press");
+                                            None
+                                        }
+                                    };
+                                } else {
+                                    self.gesture.click_eligible = false;
+                                    window.focus_window();
+                                }
                                 self.resume_navigation(Instant::now());
                             }
                             return None;
@@ -2099,6 +2335,9 @@ impl FamiliarView {
                         // location; do not snap back to its pre-notification anchor.
                         self.hidden_position = None;
                         if let Some(window) = &self.window {
+                            debug!(
+                                "Native drag has no reliable global placement observation on this backend"
+                            );
                             // Focus only after an explicit user interaction, never on a timer.
                             window.focus_window();
                             if let Err(error) = window.drag_window() {
@@ -2166,6 +2405,7 @@ impl FamiliarView {
                 }
             }
             WindowEvent::RedrawRequested if self.drawable() => {
+                self.observe_drag_window(Instant::now());
                 if let Some(window) = &self.window {
                     let size = window.inner_size();
                     if (size.width, size.height) != self.frame_size
@@ -2175,14 +2415,13 @@ impl FamiliarView {
                         return None;
                     }
                 }
+                let (animation, frame) = self.effective_pose();
                 if let (Some(pixels), Some(renderer)) = (&mut self.pixels, &mut self.renderer) {
                     if self.scene_dirty {
                         renderer.compose(
                             pixels.frame_mut(),
                             self.frame_size,
-                            self.atlas
-                                .frame(self.player.animation(), self.player.frame_index())
-                                .with_facing(self.facing),
+                            self.atlas.frame(animation, frame).with_facing(self.facing),
                             &self.latest_view,
                             self.display.is_manual().then_some(self.player.animation()),
                             self.bubble_visible,
@@ -2227,9 +2466,14 @@ impl FamiliarView {
         cursor: Option<Point>,
         motion_due: bool,
     ) -> Option<Instant> {
-        if context_menu::supported() && self.gesture.held {
-            // AppKit can finish dragging without delivering a winit release.
-            self.poll_interaction(now, context_menu::left_button_down());
+        if self.gesture.held {
+            let down = self
+                .sample_drag_pointer(now)
+                .or_else(|| context_menu::supported().then(context_menu::left_button_down));
+            if let Some(down) = down {
+                self.poll_interaction(now, down);
+            }
+            self.observe_drag_window(now);
         }
         self.restore_placement(now);
         let mut preference_wake = self.retry_placement(now);
@@ -2238,9 +2482,18 @@ impl FamiliarView {
             preference_wake = Some(preference_wake.map_or(deadline, |wake| wake.min(deadline)));
         }
         if self.geometry_held() {
-            self.last_tick = now;
-            self.resume_navigation(now);
-            return Some(now + Duration::from_millis(20));
+            if self.gesture.native_drag_active && self.drag_locomotion.active() {
+                self.tick_drag_visual(now, self.native_geometry_valid());
+            } else {
+                self.last_tick = now;
+                self.resume_navigation(now);
+            }
+            let poll_at = now + Duration::from_millis(20);
+            return Some(
+                self.drag_locomotion
+                    .deadline(now, &self.atlas, self.paused)
+                    .map_or(poll_at, |frame_at| frame_at.min(poll_at)),
+            );
         }
         self.visibility.expire(now);
         if let Err(error) = self.flush_geometry(now) {
@@ -3374,6 +3627,335 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_drag_overlay_preserves_manual_player_and_release_heading() {
+        let mut view = test_view();
+        view.display.manual(Animation::RunningLeft);
+        view.select(Animation::RunningLeft);
+        let now = view.last_tick;
+        let cursor = view.selection_index;
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.observe_drag_pose(Point { x: 10.0, y: 0.0 }, 1.0, now);
+        assert_eq!(view.effective_pose(), (Animation::RunningRight, 0));
+        view.tick_drag_visual(now + Duration::from_millis(150), true);
+        let remaining = view.player.until_next_frame(&view.atlas);
+        view.observe_drag_pose(Point { x: 8.0, y: 0.0 }, 1.0, now);
+        assert_eq!(view.effective_pose().0, Animation::RunningLeft);
+        view.end_interaction(now + Duration::from_millis(150));
+        assert_eq!(view.facing, Facing::Left);
+        assert_eq!(view.player.until_next_frame(&view.atlas), remaining);
+        assert!(view.display.is_manual());
+        assert_eq!(view.selection_index, cursor);
+        assert!(view.navigation.is_none());
+
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.observe_drag_pose(Point { x: 3.0, y: 0.0 }, 1.0, now);
+        view.end_interaction(now);
+        assert_eq!(view.player.animation(), Animation::RunningLeft);
+        assert_eq!(
+            view.facing,
+            Facing::Right,
+            "release must not reselect underlying RunningLeft"
+        );
+        view.select(Animation::RunningLeft);
+        assert_eq!(
+            view.facing,
+            Facing::Left,
+            "a future explicit selection still sets heading"
+        );
+    }
+
+    #[test]
+    fn user_drag_unmoved_vertical_and_dpi_rebase_use_actual_placement_only() {
+        let mut view = test_view();
+        let now = view.last_tick;
+        view.set_facing(Facing::Left);
+        view.gesture.moved(PhysicalPosition::new(0.0, 0.0), true);
+        view.gesture.press(2.0);
+        assert!(!view.gesture.moved(PhysicalPosition::new(8.0, 0.0), true));
+        assert!(!view.drag_locomotion.active());
+        view.begin_drag_pose(Point::default(), 2.0, now);
+        view.observe_drag_pose(Point::default(), 2.0, now);
+        assert!(view.drag_locomotion.pose().is_none());
+        assert!(!view.drag_moved);
+        view.observe_drag_pose(Point { x: 100.0, y: 50.0 }, 3.0, now);
+        assert!(view.drag_locomotion.pose().is_none());
+        assert!(
+            !view.drag_moved,
+            "DPI discontinuity alone is not a user move"
+        );
+        view.observe_drag_pose(Point { x: 100.0, y: 51.0 }, 3.0, now);
+        assert_eq!(view.effective_pose(), (Animation::RunningLeft, 0));
+        view.observe_drag_pose(Point { x: 105.9, y: 51.0 }, 3.0, now);
+        assert_eq!(view.facing, Facing::Left);
+        view.observe_drag_pose(Point { x: 106.0, y: 51.0 }, 3.0, now);
+        assert_eq!(view.facing, Facing::Right);
+    }
+
+    #[test]
+    fn user_drag_ticks_real_source_cues_without_turning_them_into_running_preview() {
+        use crate::protocol::ActivityState;
+        let mut view = test_view();
+        view.source_animation(source(ActivityState::Working, None));
+        let now = view.last_tick;
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.observe_drag_pose(Point { x: -3.0, y: 0.0 }, 1.0, now);
+        view.source_animation(source(ActivityState::Succeeded, Some(100)));
+        assert_eq!(view.player.animation(), Animation::Succeeded);
+        assert_eq!(view.effective_pose().0, Animation::RunningLeft);
+        let total: Duration = view
+            .atlas
+            .clip(Animation::Succeeded)
+            .frame_durations
+            .iter()
+            .copied()
+            .sum();
+        let at = view.last_tick + total;
+        view.tick_drag_visual(at, true);
+        assert_eq!(view.player.animation(), Animation::Idle);
+        assert!(!view.display.is_manual());
+        view.end_interaction(at);
+        view.source_animation(source(ActivityState::Succeeded, Some(100)));
+        assert_eq!(
+            view.player.animation(),
+            Animation::Idle,
+            "consumed source cue cannot replay on release"
+        );
+        assert_eq!(view.facing, Facing::Left);
+    }
+
+    #[test]
+    fn user_drag_manual_preview_and_demo_cursor_stay_on_underlying_clip() {
+        let mut view = test_view();
+        view.options.demo = true;
+        view.display.manual(Animation::Waving);
+        view.select(Animation::Waving);
+        let cursor = view.selection_index;
+        let now = view.last_tick;
+        let preview = bubble::text(&view.latest_view, Some(view.player.animation()));
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.observe_drag_pose(Point { x: 3.0, y: 0.0 }, 1.0, now);
+        let during = bubble::text(
+            &view.latest_view,
+            view.display.is_manual().then_some(view.player.animation()),
+        );
+        assert_eq!(preview.status, during.status);
+        view.tick_drag_visual(now + DEMO_INTERVAL * 2, true);
+        assert_eq!(view.selection_index, cursor);
+        view.end_interaction(now + DEMO_INTERVAL * 2);
+        assert_eq!(view.next_demo, now + DEMO_INTERVAL * 3);
+        assert_eq!(
+            view.player.animation(),
+            Animation::Idle,
+            "manual one-shot genuinely expires under overlay"
+        );
+    }
+
+    #[test]
+    fn user_drag_pause_before_and_during_overlay_freezes_without_clip_debt() {
+        let mut view = test_view();
+        view.set_paused(true);
+        let now = view.last_tick;
+        let base = view.effective_pose();
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.observe_drag_pose(Point { x: 3.0, y: 0.0 }, 1.0, now);
+        view.tick_drag_visual(now + Duration::from_secs(60), true);
+        assert_eq!(view.effective_pose(), base);
+        assert_eq!(view.facing, Facing::Right);
+        view.set_paused(false);
+        let resume = view.last_tick;
+        view.tick_drag_visual(resume, true);
+        assert_eq!(view.effective_pose(), (Animation::RunningRight, 0));
+        view.set_paused(true);
+        let paused = view.effective_pose();
+        view.tick_drag_visual(view.last_tick + Duration::from_secs(60), true);
+        assert_eq!(view.effective_pose(), paused);
+        view.set_paused(false);
+        view.tick_drag_visual(view.last_tick, true);
+        assert_eq!(view.effective_pose(), paused);
+    }
+
+    #[test]
+    fn user_drag_cache_uses_overlay_pose_and_painted_alpha_in_both_headings() {
+        let mut view = test_view();
+        view.display.manual(Animation::Working);
+        view.select(Animation::Working);
+        let now = view.last_tick;
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        for x in [10.0, -10.0] {
+            view.observe_drag_pose(Point { x, y: 0.0 }, 1.0, now);
+            let size = (241, 263);
+            view.cache_raster(size);
+            let key = view.raster.as_ref().unwrap().key;
+            assert_eq!((key.animation, key.frame), view.effective_pose());
+            assert_eq!(key.facing, view.facing);
+            let sprite = view
+                .atlas
+                .frame(key.animation, key.frame)
+                .with_facing(key.facing);
+            let mut painted = vec![0; size.0 as usize * size.1 as usize * 4];
+            bubble::Renderer::new(None, 12.0)
+                .with_sprite_scale(view.options.render_sprite_scale())
+                .compose(
+                    &mut painted,
+                    size,
+                    sprite,
+                    &view.latest_view,
+                    Some(view.player.animation()),
+                    false,
+                );
+            let projection =
+                bubble::SpriteProjection::new(size, false, view.options.render_sprite_scale());
+            let (x0, y0, x1, y1) = projection.bounds;
+            let mut alpha = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    alpha.push(painted[(y * size.0 as usize + x) * 4 + 3]);
+                }
+            }
+            assert_eq!(alpha, projection.alpha(sprite));
+            for y in 0..(y1 - y0) {
+                for x in 0..(x1 - x0) {
+                    assert_eq!(
+                        view.raster.as_ref().unwrap().mask.contact(
+                            Point {
+                                x: x as f64 + 0.25,
+                                y: y as f64 + 0.25
+                            },
+                            SpriteGeometry {
+                                origin: Point::default(),
+                                pixel_scale: 1.0
+                            },
+                        ),
+                        alpha[y * (x1 - x0) + x] >= 32
+                    );
+                }
+            }
+            view.scene_dirty = false;
+            view.observe_drag_pose(Point { x, y: 1.0 }, 1.0, now);
+            assert!(
+                !view.scene_dirty,
+                "same heading observations must not recreate running frames"
+            );
+            assert!(view.raster.as_ref().unwrap().key == key);
+        }
+        view.end_interaction(now);
+        assert!(view.raster.is_none());
+        assert_eq!(view.raster_key((241, 263)).animation, Animation::Working);
+    }
+
+    #[test]
+    fn user_drag_failure_unmoved_release_and_lost_release_do_not_leave_overlay_or_save_clicks() {
+        let mut view = test_view();
+        let now = view.last_tick;
+        assert!(view.start_user_drag(now).is_err());
+        assert!(!view.drag_locomotion.active());
+        view.gesture.press(1.0);
+        view.commit_drag();
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.capture_placement_with(now, || panic!("unmoved accepted drag cannot save"));
+        view.poll_interaction(now, false);
+        assert!(!view.geometry_held());
+        assert!(!view.drag_locomotion.active());
+        assert!(view.pending_placement.is_none());
+
+        view.display.manual(Animation::RunningLeft);
+        view.select(Animation::RunningLeft);
+        view.gesture.press(1.0);
+        view.commit_drag();
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.observe_drag_pose(Point { x: 5.0, y: 0.0 }, 1.0, now);
+        let base_remaining = view.player.until_next_frame(&view.atlas);
+        view.poll_interaction(now, false);
+        assert!(!view.drag_locomotion.active());
+        assert_eq!(view.facing, Facing::Right);
+        assert_eq!(view.player.animation(), Animation::RunningLeft);
+        assert_eq!(view.player.until_next_frame(&view.atlas), base_remaining);
+        assert_eq!(
+            view.release_click(now),
+            None,
+            "late duplicate release is not a click"
+        );
+        assert!(view.drag_pointer.is_none() && view.manual_drag.is_none());
+    }
+
+    #[test]
+    fn user_drag_wm_focus_grab_keeps_held_and_pending_snapshots_until_physical_release() {
+        for down in [Some(true), None] {
+            let mut view = test_view();
+            view.display.manual(Animation::RunningLeft);
+            view.select(Animation::RunningLeft);
+            let now = view.last_tick;
+            view.gesture.press(1.0);
+            view.commit_drag();
+            view.begin_drag_pose(Point::default(), 1.0, now);
+            view.observe_drag_pose(Point { x: 5.0, y: 0.0 }, 1.0, now);
+            view.focus_lost(now, down);
+            assert!(view.gesture.native_drag_active && view.geometry_held());
+            assert!(view.drag_locomotion.active());
+            assert!(view.pending_placement.is_none());
+
+            let updated = FamiliarSettings {
+                sprite_scale: 1.0,
+                ..view.settings
+            };
+            let old_scale = view.options.sprite_scale;
+            view.apply_settings(updated).unwrap();
+            let at = now + Duration::from_millis(150);
+            view.observe_drag_pose(Point { x: 1.0, y: 0.0 }, 1.0, at);
+            view.tick_drag_visual(at, true);
+            view.flush_geometry(at).unwrap();
+            assert_eq!(view.options.sprite_scale, old_scale);
+            assert_eq!(view.facing, Facing::Left);
+            assert_eq!(view.effective_pose().0, Animation::RunningLeft);
+            assert!(
+                view.effective_pose().1 > 0,
+                "running must keep ticking after focus-out"
+            );
+
+            // The physical-up observation includes the final position before ending.
+            view.observe_drag_pose(Point { x: 4.0, y: 0.0 }, 1.0, at);
+            let base = view.player.frame_index();
+            view.focus_lost(at, Some(false));
+            assert!(!view.geometry_held());
+            assert!(!view.drag_locomotion.active());
+            assert_eq!(view.facing, Facing::Right);
+            assert_eq!(view.player.frame_index(), base);
+            assert_eq!(view.player.animation(), Animation::RunningLeft);
+            view.focus_lost(at, Some(false));
+            assert_eq!(view.release_click(at), None);
+            assert_eq!(view.facing, Facing::Right);
+            view.flush_geometry(at).unwrap();
+            assert_eq!(view.options.sprite_scale, updated.sprite_scale);
+        }
+    }
+
+    #[test]
+    fn user_drag_visual_tick_does_not_flush_deferred_layout() {
+        let mut view = test_view();
+        let now = view.last_tick;
+        view.gesture.press(1.0);
+        view.commit_drag();
+        view.begin_drag_pose(Point::default(), 1.0, now);
+        view.observe_drag_pose(Point { x: 3.0, y: 0.0 }, 1.0, now);
+        let old = familiar_settings(&view.options);
+        let updated = FamiliarSettings {
+            sprite_scale: 1.0,
+            ..old
+        };
+        view.apply_settings(updated).unwrap();
+        view.visibility.reveal(now);
+        view.tick_drag_visual(now + Duration::from_millis(300), true);
+        view.flush_geometry(now).unwrap();
+        assert_eq!(familiar_settings(&view.options), old);
+        assert!(!view.bubble_visible);
+        assert!(view.drag_locomotion.pose().is_some());
+        view.end_interaction(now);
+        view.flush_geometry(now).unwrap();
+        assert_eq!(familiar_settings(&view.options), updated);
+        assert!(view.bubble_visible);
+    }
+
+    #[test]
     fn path_resolution_is_lazy_and_preserves_unavailable_reason() {
         let mut options = options();
         options.no_preferences = true;
@@ -4095,7 +4677,7 @@ mod tests {
         let now = Instant::now();
         let view = app.views.get_mut("main").unwrap();
         let old = familiar_settings(&view.options);
-        let old_size = layout_size(false, view.options.sprite_scale, 1.0);
+        let old_size = layout_size(false, view.options.render_sprite_scale(), 1.0);
         let anchor = PhysicalPosition::new(f64::from(old_size.0 - 1), f64::from(old_size.1 - 1));
         view.gesture.moved(anchor, true);
         view.gesture.press(1.0);
@@ -4111,7 +4693,10 @@ mod tests {
         view.flush_geometry(now).unwrap();
         assert_eq!(view.settings, snapshot.settings);
         assert_eq!(familiar_settings(&view.options), old);
-        assert_eq!(layout_size(false, view.options.sprite_scale, 1.0), old_size);
+        assert_eq!(
+            layout_size(false, view.options.render_sprite_scale(), 1.0),
+            old_size
+        );
         // A post-tracking snapshot also stays deferred until finish_menu.
         snapshot.settings.bubble_duration = 9.0;
         app.stage_snapshot(vec![snapshot.clone()]);
@@ -4119,7 +4704,7 @@ mod tests {
         assert_eq!(familiar_settings(&view.options), old);
         view.finish_menu(now).unwrap();
         assert_eq!(familiar_settings(&view.options), snapshot.settings);
-        let new_size = layout_size(false, view.options.sprite_scale, 1.0);
+        let new_size = layout_size(false, view.options.render_sprite_scale(), 1.0);
         assert!(anchor.x > f64::from(new_size.0));
         assert!(anchor.y > f64::from(new_size.1));
     }
@@ -4138,7 +4723,18 @@ mod tests {
             if !tracking {
                 view.finish_menu(Instant::now()).unwrap();
             }
-            assert_eq!(view.options.sprite_scale, 0.5);
+            assert_eq!(
+                view.options.sprite_scale,
+                if tracking {
+                    0.7
+                } else {
+                    canonical.sprite_scale
+                }
+            );
+            assert_eq!(
+                view.options.render_sprite_scale(),
+                if tracking { 0.7 } else { 0.5 }
+            );
             assert_eq!(view.settings, canonical);
             let catalog = context_menu::entries(context_menu::Context {
                 paused: view.paused,
@@ -4152,27 +4748,33 @@ mod tests {
                 attachments: None,
                 open_familiar: None,
             });
+            let fields = catalog
+                .iter()
+                .find_map(|entry| match entry {
+                    context_menu::Entry::Submenu { label, entries } if label == "Settings" => {
+                        Some(entries)
+                    }
+                    _ => None,
+                })
+                .expect("settings submenu missing");
             let context_menu::Entry::Submenu {
-                entries: fields, ..
-            } = &catalog[6]
-            else {
-                panic!("settings submenu missing")
-            };
-            let context_menu::Entry::Submenu {
-                entries: values, ..
+                label,
+                entries: values,
             } = &fields[0]
             else {
                 panic!("sprite settings missing")
             };
-            assert_eq!(values.len(), 5);
-            assert!(
-                values[..4]
-                    .iter()
-                    .all(|entry| matches!(entry, context_menu::Entry::Item { checked: false, .. }))
-            );
-            assert!(
-                matches!(&values[4], context_menu::Entry::Item { label, checked: true, action: None, .. } if label == "Custom (0.500000001)")
-            );
+            assert!(label.ends_with(" — Custom (0.500000001)"));
+            assert_eq!(values.len(), 4);
+            assert!(values.iter().all(|entry| matches!(
+                entry,
+                context_menu::Entry::Item {
+                    checked: false,
+                    enabled: true,
+                    action: Some(_),
+                    ..
+                }
+            )));
         }
     }
 
@@ -5835,7 +6437,7 @@ mod tests {
         for sprite_scale in [0.525, 0.75, 1.0, 1.875] {
             let mut opts = options();
             opts.scale = 1.5;
-            opts.sprite_scale = sprite_scale;
+            opts.sprite_scale = f64::from(sprite_scale);
             let mut view = FamiliarView::new(
                 "first".into(),
                 character(DEFAULT_CHARACTER_ID).unwrap(),
@@ -5907,7 +6509,7 @@ mod tests {
                 );
                 let now = Instant::now();
                 injected_corner(&mut view, now);
-                let scale = view.options.sprite_scale;
+                let scale = view.options.render_sprite_scale();
                 let hidden = (layout_size(false, scale, backing), false, scale);
                 let shown = (layout_size(true, scale, backing), true, scale);
                 let mut position = PhysicalPosition::new(-500, 300);
@@ -6492,6 +7094,51 @@ mod tests {
     }
 
     #[test]
+    fn exact_default_and_same_raster_custom_scale_survive_settings_and_deferral() {
+        for deferred in [false, true] {
+            let mut view = test_view();
+            assert_eq!(view.options.sprite_scale, 0.7_f64);
+            assert_eq!(view.settings, FamiliarSettings::default());
+            assert_eq!(familiar_settings(&view.options), view.settings);
+            let now = view.last_tick;
+            injected_corner(&mut view, now);
+            let size = bubble::dimensions(false, view.options.render_sprite_scale());
+            view.cache_raster(size);
+            let key = view.raster.as_ref().unwrap().key;
+            view.scene_dirty = false;
+            let custom = FamiliarSettings {
+                sprite_scale: f64::from_bits(0.7_f64.to_bits() + 1),
+                ..view.settings
+            };
+            assert_ne!(custom.sprite_scale, view.options.sprite_scale);
+            assert_eq!(
+                custom.sprite_scale as f32,
+                view.options.render_sprite_scale()
+            );
+            view.menu_open = deferred;
+            view.apply_settings(custom).unwrap();
+            assert_eq!(view.settings, custom);
+            if deferred {
+                assert_eq!(view.options.sprite_scale, 0.7_f64);
+                assert_eq!(view.deferred_settings, Some(custom));
+                view.finish_menu(now).unwrap();
+            }
+            assert_eq!(familiar_settings(&view.options), custom);
+            assert_eq!(
+                view.options.sprite_scale.to_bits(),
+                custom.sprite_scale.to_bits()
+            );
+            assert_eq!(
+                bubble::dimensions(false, view.options.render_sprite_scale()),
+                size
+            );
+            assert!(!view.scene_dirty);
+            assert!(view.raster.as_ref().unwrap().key == key);
+            assert!(matches!(view.navigation, Some(Navigation::Corner { .. })));
+        }
+    }
+
+    #[test]
     fn settings_update_only_selected_view_without_resetting_live_state() {
         for manual in [false, true] {
             for seeking in [false, true] {
@@ -6513,7 +7160,10 @@ mod tests {
                 view.player.advance(Duration::from_millis(175), &view.atlas);
                 view.paused = true;
                 view.scene_dirty = false;
-                view.cache_raster(bubble::dimensions(false, view.options.sprite_scale));
+                view.cache_raster(bubble::dimensions(
+                    false,
+                    view.options.render_sprite_scale(),
+                ));
                 view.renderer = Some(bubble::Renderer::new(
                     Some(Typeface::bundled().unwrap()),
                     12.0,
@@ -6555,7 +7205,10 @@ mod tests {
                 assert_eq!(view.next_demo, demo);
                 assert_eq!(view.visibility.deadline(), deadline);
                 view.scene_dirty = false;
-                view.cache_raster(bubble::dimensions(false, view.options.sprite_scale));
+                view.cache_raster(bubble::dimensions(
+                    false,
+                    view.options.render_sprite_scale(),
+                ));
                 app.stage_snapshot(vec![selected, familiar("other")]);
                 assert!(!app.views["selected"].scene_dirty);
                 assert!(app.views["selected"].raster.is_some());
@@ -6592,7 +7245,7 @@ mod tests {
             Some(now + Duration::from_secs_f64(17.25))
         );
         assert_eq!(
-            bubble::dimensions(false, view.options.sprite_scale),
+            bubble::dimensions(false, view.options.render_sprite_scale()),
             (72, 78)
         );
     }
@@ -6606,7 +7259,10 @@ mod tests {
         view.player.advance(Duration::from_millis(175), &view.atlas);
         let frame_index = view.player.frame_index();
         let remaining = view.player.until_next_frame(&view.atlas);
-        view.cache_raster(bubble::dimensions(false, view.options.sprite_scale));
+        view.cache_raster(bubble::dimensions(
+            false,
+            view.options.render_sprite_scale(),
+        ));
         view.apply_settings(FamiliarSettings {
             sprite_scale: 1.0,
             ..FamiliarSettings::default()

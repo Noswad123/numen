@@ -132,7 +132,7 @@ pub fn entries(context: Context) -> Vec<Entry> {
                 "bubble_duration" => settings.bubble_duration,
                 _ => unreachable!("trusted settings catalog"),
             };
-            let mut values: Vec<_> = presets
+            let values: Vec<_> = presets
                 .iter()
                 .map(|(name, value)| {
                     let mut patch = SettingsPatch::default();
@@ -151,17 +151,12 @@ pub fn entries(context: Context) -> Vec<Entry> {
                     }
                 })
                 .collect();
-            if !presets.iter().any(|(_, value)| current == *value) {
-                values.push(Entry::Item {
-                    label: format!("Custom ({current})"),
-                    action: None,
-                    enabled: false,
-                    checked: true,
-                    tooltip: None,
-                });
-            }
             Entry::Submenu {
-                label: (*label).into(),
+                label: if presets.iter().any(|(_, value)| current == *value) {
+                    (*label).into()
+                } else {
+                    format!("{label} — Custom ({current})")
+                },
                 entries: values,
             }
         }));
@@ -211,7 +206,40 @@ pub fn entries(context: Context) -> Vec<Entry> {
             tooltip: None,
         },
     ]);
-    entries
+    prune_entries(entries)
+}
+
+/// Keep availability policy in the shared catalog, including nested menus.
+fn prune_entries(entries: Vec<Entry>) -> Vec<Entry> {
+    let mut visible = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Entry::Item {
+                enabled: true,
+                action: Some(_),
+                ..
+            } => entry,
+            Entry::Item { .. } => continue,
+            Entry::Submenu { label, entries } => {
+                let entries = prune_entries(entries);
+                if entries.is_empty() {
+                    continue;
+                }
+                Entry::Submenu { label, entries }
+            }
+            Entry::Separator => {
+                if visible.is_empty() || matches!(visible.last(), Some(Entry::Separator)) {
+                    continue;
+                }
+                Entry::Separator
+            }
+        };
+        visible.push(entry);
+    }
+    if matches!(visible.last(), Some(Entry::Separator)) {
+        visible.pop();
+    }
+    visible
 }
 
 fn unsafe_menu_char(c: char) -> bool {
@@ -256,30 +284,7 @@ fn target_details(target: &FocusTarget) -> String {
 
 fn attachment_entries(context: AttachmentContext) -> Entry {
     let mut rows = Vec::new();
-    let disabled = |label: &str, tooltip| Entry::Item {
-        label: label.into(),
-        action: None,
-        enabled: false,
-        checked: false,
-        tooltip,
-    };
-    if !context.available {
-        rows.push(disabled("Chat list updating—reopen menu", None));
-    } else {
-        if let Some(current) = &context.current
-            && !context
-                .choices
-                .iter()
-                .any(|choice| &choice.target == current)
-        {
-            rows.push(disabled(
-                "Current chat unavailable",
-                Some(target_details(current)),
-            ));
-        }
-        if context.choices.is_empty() {
-            rows.push(disabled("No compatible live chats", None));
-        }
+    if context.available {
         let choices: Vec<_> = context
             .choices
             .iter()
@@ -349,7 +354,7 @@ pub fn copy_text(text: &str) -> anyhow::Result<()> {
 }
 
 /// An original mouse-down captured on the main thread, not the later drag event.
-/// Keep the caller's window alive until `start` returns.
+/// Keep the caller's window alive through validation.
 pub struct DragStart {
     #[cfg(target_os = "macos")]
     event: objc2::rc::Retained<objc2_app_kit::NSEvent>,
@@ -372,10 +377,10 @@ pub fn capture_drag(window: &winit::window::Window) -> anyhow::Result<DragStart>
 }
 
 impl DragStart {
-    /// Returning does not imply mouse-up; track `left_button_down()` separately.
-    pub fn start(&self, window: &winit::window::Window) -> anyhow::Result<()> {
+    /// Validate the retained press without entering AppKit's nested drag loop.
+    pub fn validate(&self, window: &winit::window::Window) -> anyhow::Result<()> {
         #[cfg(target_os = "macos")]
-        return native::start_drag(self, window);
+        return native::validate_drag(self, window);
         #[cfg(not(target_os = "macos"))]
         {
             let _ = window;
@@ -534,7 +539,7 @@ mod native {
         })
     }
 
-    pub(super) fn start_drag(start: &DragStart, window: &winit::window::Window) -> Result<()> {
+    pub(super) fn validate_drag(start: &DragStart, window: &winit::window::Window) -> Result<()> {
         let mtm = MainThreadMarker::new().context("Native drag requires the main thread")?;
         anyhow::ensure!(
             start.window_id == window.id(),
@@ -554,7 +559,6 @@ mod native {
             )?;
         }
         anyhow::ensure!(left_button_down(), "Left mouse button is no longer pressed");
-        native_window.performWindowDragWithEvent(&start.event);
         Ok(())
     }
 
@@ -785,6 +789,122 @@ mod tests {
         }
     }
 
+    fn action_entry(catalog: &[Entry], expected: Action) -> Option<&Entry> {
+        catalog.iter().find_map(|entry| match entry {
+            Entry::Item {
+                action: Some(action),
+                ..
+            } if *action == expected => Some(entry),
+            Entry::Submenu { entries, .. } => action_entry(entries, expected),
+            _ => None,
+        })
+    }
+
+    fn submenu<'a>(catalog: &'a [Entry], expected: &str) -> Option<&'a [Entry]> {
+        catalog.iter().find_map(|entry| match entry {
+            Entry::Submenu { label, entries } if label == expected => Some(entries.as_slice()),
+            _ => None,
+        })
+    }
+
+    fn assert_actionable(catalog: &[Entry]) {
+        assert!(!matches!(catalog.first(), Some(Entry::Separator)));
+        assert!(!matches!(catalog.last(), Some(Entry::Separator)));
+        assert!(
+            !catalog
+                .windows(2)
+                .any(|pair| pair == [Entry::Separator, Entry::Separator])
+        );
+        for entry in catalog {
+            match entry {
+                Entry::Item {
+                    enabled, action, ..
+                } => {
+                    assert!(*enabled);
+                    assert!(action.is_some());
+                }
+                Entry::Submenu { entries, .. } => {
+                    assert!(!entries.is_empty());
+                    assert_actionable(entries);
+                }
+                Entry::Separator => {}
+            }
+        }
+    }
+
+    #[test]
+    fn pruning_recursively_removes_unavailable_rows_empty_menus_and_extra_separators() {
+        let item = |action, enabled| Entry::Item {
+            label: "Test".into(),
+            action,
+            enabled,
+            checked: false,
+            tooltip: None,
+        };
+        let empty = Entry::Submenu {
+            label: "Empty".into(),
+            entries: vec![
+                Entry::Separator,
+                item(None, true),
+                item(Some(Action::OpenChat), false),
+                Entry::Separator,
+            ],
+        };
+        let catalog = prune_entries(vec![
+            Entry::Separator,
+            empty.clone(),
+            item(Some(Action::RevealStatus), true),
+            Entry::Separator,
+            empty.clone(),
+            Entry::Separator,
+            Entry::Submenu {
+                label: "Nested".into(),
+                entries: vec![
+                    Entry::Separator,
+                    empty,
+                    item(Some(Action::QuitNumen), true),
+                    Entry::Separator,
+                ],
+            },
+            Entry::Separator,
+        ]);
+        assert_actionable(&catalog);
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog[1], Entry::Separator);
+        assert_eq!(submenu(&catalog, "Nested").unwrap().len(), 1);
+        assert_eq!(prune_entries(catalog.clone()), catalog);
+    }
+
+    #[test]
+    fn catalog_gates_each_capability_independently() {
+        for mask in 0..32 {
+            let mut context = context(Some(FamiliarSettings::default()));
+            context.bubbles = mask & 1 != 0;
+            context.copy_session_id = mask & 2 != 0;
+            context.open_chat = mask & 4 != 0;
+            context.navigation = mask & 8 != 0;
+            context.corner_navigation = mask & 16 != 0;
+            context.preferences = true;
+            let catalog = entries(context);
+            assert_actionable(&catalog);
+            for (bit, action) in [
+                Action::RevealStatus,
+                Action::CopySessionId,
+                Action::OpenChat,
+                Action::GoToMouse,
+                Action::GoToCorner,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    action_entry(&catalog, action).is_some(),
+                    mask & (1 << bit) != 0
+                );
+            }
+        }
+    }
+
     #[test]
     fn chat_pages_reach_all_512_choices_with_bounded_unique_rows_and_exact_details() {
         let choices: Vec<_> = (0..512).map(chat).collect();
@@ -835,23 +955,25 @@ mod tests {
     #[test]
     fn attachment_gates_empty_current_unavailable_and_current_reselect() {
         for available in [false, true] {
-            let catalog = attachment_entries(AttachmentContext {
-                current: Some(chat(0).target),
-                available,
-                choices: Vec::new(),
-            });
-            let Entry::Submenu { entries: rows, .. } = catalog else {
-                panic!()
-            };
-            assert!(rows.iter().all(|row| matches!(
-                row,
-                Entry::Item {
-                    enabled: false,
-                    action: None,
-                    ..
+            for choices in [Vec::new(), vec![chat(1)]] {
+                let mut context = context(None);
+                context.attachments = Some(AttachmentContext {
+                    current: Some(chat(0).target),
+                    available,
+                    choices: choices.clone(),
+                });
+                let catalog = entries(context);
+                assert_actionable(&catalog);
+                let attachments = submenu(&catalog, "Change attachment");
+                assert_eq!(attachments.is_some(), available && !choices.is_empty());
+                if let Some(rows) = attachments {
+                    assert_eq!(rows.len(), 1);
+                    assert!(matches!(
+                        action_entry(rows, Action::Attach(0)),
+                        Some(Entry::Item { checked: false, .. })
+                    ));
                 }
-            )));
-            assert!(rows.iter().any(|row| matches!(row, Entry::Item { label, .. } if label == if available { "No compatible live chats" } else { "Chat list updating—reopen menu" })));
+            }
         }
         for count in [1, 16, 17] {
             let choices: Vec<_> = (0..count).map(chat).collect();
@@ -1001,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn attachment_is_second_for_attached_unattached_and_unavailable_views() {
+    fn attachment_is_present_only_for_available_choices() {
         for attached in [false, true] {
             for available in [false, true] {
                 let mut context = context(Some(FamiliarSettings::default()));
@@ -1024,7 +1146,7 @@ mod tests {
                 } else {
                     "Attach to app / chat"
                 };
-                assert!(matches!(&catalog[1], Entry::Submenu { label, .. } if label == expected));
+                assert_eq!(submenu(&catalog, expected).is_some(), available);
                 assert_eq!(
                     catalog
                         .iter()
@@ -1032,22 +1154,11 @@ mod tests {
                             Entry::Submenu { label, .. } if label == expected
                         ))
                         .count(),
-                    1
+                    usize::from(available)
                 );
-                assert!(matches!(
-                    catalog[2],
-                    Entry::Item {
-                        action: Some(Action::CopySessionId),
-                        ..
-                    }
-                ));
-                assert!(matches!(
-                    catalog[3],
-                    Entry::Item {
-                        action: Some(Action::OpenChat),
-                        ..
-                    }
-                ));
+                assert!(action_entry(&catalog, Action::CopySessionId).is_none());
+                assert!(action_entry(&catalog, Action::OpenChat).is_none());
+                assert_actionable(&catalog);
             }
         }
     }
@@ -1068,20 +1179,20 @@ mod tests {
                 )
             });
             match available {
-                None => assert!(open.is_none()),
-                Some(enabled) => {
+                None | Some(false) => assert!(open.is_none()),
+                Some(true) => {
                     let index = open.unwrap();
                     assert!(matches!(&catalog[index], Entry::Item {
                         label, enabled: actual, checked: false, ..
-                    } if label == "Open another familiar" && *actual == enabled));
+                    } if label == "Open another familiar" && *actual));
                     assert_eq!(catalog[index + 1], Entry::Separator);
-                    // Native rendering must not assign a selector to the full-capacity row.
                     assert_eq!(
-                        action_for_tag(&[Some(Action::OpenFamiliar).filter(|_| enabled)], 1),
-                        enabled.then_some(Action::OpenFamiliar)
+                        action_for_tag(&[Some(Action::OpenFamiliar)], 1),
+                        Some(Action::OpenFamiliar)
                     );
                 }
             }
+            assert_actionable(&catalog);
             assert!(matches!(
                 catalog.last(),
                 Some(Entry::Item {
@@ -1109,32 +1220,24 @@ mod tests {
             attachments: None,
             open_familiar: None,
         });
-        assert!(matches!(
-            &catalog[0],
-            Entry::Item {
-                action: Some(Action::RevealStatus),
-                enabled: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            &catalog[3],
-            Entry::Item {
-                action: Some(Action::GoToMouse),
-                enabled: false,
-                ..
-            }
-        ));
+        for action in [
+            Action::RevealStatus,
+            Action::CopySessionId,
+            Action::OpenChat,
+            Action::GoToMouse,
+            Action::GoToCorner,
+        ] {
+            assert!(action_entry(&catalog, action).is_none());
+        }
+        assert_actionable(&catalog);
         assert!(
-            matches!(&catalog[5], Entry::Item { label, action: Some(Action::SetPaused(false)), checked: true, .. } if label == "Resume")
+            matches!(action_entry(&catalog, Action::SetPaused(false)), Some(Entry::Item { label, checked: true, .. }) if label == "Resume")
         );
-        assert_eq!(catalog[6], Entry::Separator);
         assert!(
-            matches!(&catalog[7], Entry::Item { label, action: Some(Action::CloseFamiliar), .. } if label == "Close familiar")
+            matches!(action_entry(&catalog, Action::CloseFamiliar), Some(Entry::Item { label, .. }) if label == "Close familiar")
         );
-        assert_eq!(catalog[8], Entry::Separator);
         assert!(
-            matches!(&catalog[9], Entry::Item { label, action: Some(Action::QuitNumen), .. } if label == "Quit Numen (all familiars)")
+            matches!(action_entry(&catalog, Action::QuitNumen), Some(Entry::Item { label, .. }) if label == "Quit Numen (all familiars)")
         );
         assert!(Action::QuitNumen.is_service());
         assert!(Action::OpenFamiliar.is_service());
@@ -1154,12 +1257,12 @@ mod tests {
             assert!(!action.is_service());
         }
         assert!(
-            matches!(&entries(context(None))[5], Entry::Item { label, action: Some(Action::SetPaused(true)), checked: false, .. } if label == "Pause")
+            matches!(action_entry(&entries(context(None)), Action::SetPaused(true)), Some(Entry::Item { label, checked: false, .. }) if label == "Pause")
         );
     }
 
     #[test]
-    fn navigation_capabilities_are_independent_and_keep_common_row_positions() {
+    fn navigation_capabilities_are_independent() {
         for navigation in [false, true] {
             for corner_navigation in [false, true] {
                 for attachments in [false, true] {
@@ -1173,20 +1276,18 @@ mod tests {
                         choices: Vec::new(),
                     });
                     let catalog = entries(context);
-                    let mouse = 3 + usize::from(attachments);
-                    for (index, expected_label, expected_action, expected_enabled) in [
-                        (mouse, "Go to mouse", Action::GoToMouse, navigation),
-                        (
-                            mouse + 1,
-                            "Go to random corner",
-                            Action::GoToCorner,
-                            corner_navigation,
-                        ),
+                    assert_actionable(&catalog);
+                    for (expected_label, expected_action, expected_enabled) in [
+                        ("Go to mouse", Action::GoToMouse, navigation),
+                        ("Go to random corner", Action::GoToCorner, corner_navigation),
                     ] {
-                        assert!(matches!(&catalog[index], Entry::Item {
-                            label, action: Some(action), enabled, checked: false, tooltip: None,
-                        } if label == expected_label && *action == expected_action
-                            && *enabled == expected_enabled));
+                        let row = action_entry(&catalog, expected_action);
+                        assert_eq!(row.is_some(), expected_enabled);
+                        if let Some(row) = row {
+                            assert!(matches!(row, Entry::Item {
+                                label, enabled: true, checked: false, tooltip: None, ..
+                            } if label == expected_label));
+                        }
                         assert_eq!(
                             action_for_tag(
                                 &[Some(expected_action).filter(|_| expected_enabled)],
@@ -1206,7 +1307,7 @@ mod tests {
                             _ => None,
                         })
                         .collect();
-                    assert_eq!(service_actions, [Action::OpenFamiliar, Action::QuitNumen]);
+                    assert_eq!(service_actions, [Action::QuitNumen]);
                 }
             }
         }
@@ -1219,9 +1320,12 @@ mod tests {
             context.bubbles = false;
             context.copy_session_id = attached;
             let catalog = entries(context);
-            assert!(matches!(&catalog[1], Entry::Item {
-                label, action: Some(Action::CopySessionId), enabled, checked: false, ..
-            } if label == "Copy session ID" && *enabled == attached));
+            assert_eq!(
+                action_entry(&catalog, Action::CopySessionId).is_some(),
+                attached
+            );
+            assert!(action_entry(&catalog, Action::RevealStatus).is_none());
+            assert_actionable(&catalog);
             assert_eq!(
                 action_for_tag(&[Some(Action::CopySessionId).filter(|_| attached)], 1),
                 attached.then_some(Action::CopySessionId)
@@ -1236,9 +1340,12 @@ mod tests {
             context.bubbles = false;
             context.open_chat = available;
             let catalog = entries(context);
-            assert!(matches!(&catalog[2], Entry::Item {
-                label, action: Some(Action::OpenChat), enabled, checked: false, ..
-            } if label == "Open chat" && *enabled == available));
+            assert_eq!(
+                action_entry(&catalog, Action::OpenChat).is_some(),
+                available
+            );
+            assert!(action_entry(&catalog, Action::RevealStatus).is_none());
+            assert_actionable(&catalog);
             assert_eq!(
                 action_for_tag(&[Some(Action::OpenChat).filter(|_| available)], 1),
                 available.then_some(Action::OpenChat)
@@ -1248,22 +1355,29 @@ mod tests {
 
     #[test]
     fn presets_are_exact_checked_and_protocol_valid() {
+        assert_eq!(
+            crate::menu::SETTINGS[0].2,
+            [
+                ("Small", 0.5),
+                ("Default", 0.7),
+                ("Large", 1.0),
+                ("XL", 2.0),
+            ]
+        );
         let catalog = entries(context(Some(FamiliarSettings::default())));
-        let Entry::Submenu {
-            entries: fields, ..
-        } = &catalog[6]
-        else {
-            panic!("settings missing")
-        };
+        let fields = submenu(&catalog, "Settings").expect("settings missing");
+        assert_actionable(&catalog);
         assert_eq!(fields.len(), 3);
         for (index, field) in fields.iter().enumerate() {
             let Entry::Submenu {
-                entries: values, ..
+                label,
+                entries: values,
             } = field
             else {
                 panic!("field missing")
             };
             assert_eq!(values.len(), 4);
+            assert_eq!(label, crate::menu::SETTINGS[index].1);
             for (preset, entry) in values.iter().enumerate() {
                 let Entry::Item {
                     action: Some(Action::Settings(patch)),
@@ -1288,30 +1402,48 @@ mod tests {
     }
 
     #[test]
+    fn sprite_presets_recognize_new_default_small_and_saved_custom_values() {
+        for (current, expected_label, expected_checked) in [
+            (0.7, "Sprite size", Some(1)),
+            (0.5, "Sprite size", Some(0)),
+            (0.25, "Sprite size — Custom (0.25)", None),
+        ] {
+            let catalog = entries(context(Some(FamiliarSettings {
+                sprite_scale: current,
+                ..Default::default()
+            })));
+            let fields = submenu(&catalog, "Settings").unwrap();
+            let values = submenu(fields, expected_label).unwrap();
+            for (index, entry) in values.iter().enumerate() {
+                assert!(matches!(entry, Entry::Item { checked, .. }
+                    if *checked == (Some(index) == expected_checked)));
+            }
+        }
+    }
+
+    #[test]
     fn custom_values_never_check_or_invent_a_default() {
         let catalog = entries(context(Some(FamiliarSettings {
-            sprite_scale: 0.7,
+            sprite_scale: 0.73,
             font_size: 13.0,
             bubble_duration: 7.0,
         })));
-        let Entry::Submenu {
-            entries: fields, ..
-        } = &catalog[6]
-        else {
-            panic!("settings missing")
-        };
-        for (field, value) in fields.iter().zip(["0.7", "13", "7"]) {
-            let Entry::Submenu { entries, .. } = field else {
+        let fields = submenu(&catalog, "Settings").expect("settings missing");
+        assert_actionable(&catalog);
+        for ((field, value), (_, original_label, _)) in fields
+            .iter()
+            .zip(["0.73", "13", "7"])
+            .zip(crate::menu::SETTINGS.iter())
+        {
+            let Entry::Submenu { label, entries } = field else {
                 panic!("field missing")
             };
-            assert_eq!(entries.len(), 5);
+            assert_eq!(label, &format!("{original_label} — Custom ({value})"));
+            assert_eq!(entries.len(), 4);
             assert!(
-                entries[..4]
+                entries
                     .iter()
                     .all(|entry| matches!(entry, Entry::Item { checked: false, .. }))
-            );
-            assert!(
-                matches!(&entries[4], Entry::Item { label, action: None, checked: true, enabled: false, .. } if label == &format!("Custom ({value})"))
             );
         }
         for value in [f64::NAN, f64::INFINITY, -1.0, 99.0] {
@@ -1323,6 +1455,26 @@ mod tests {
                 .iter()
                 .all(|entry| !matches!(entry, Entry::Submenu { .. }))
             );
+        }
+    }
+
+    #[test]
+    fn custom_value_next_to_a_preset_is_not_rounded_or_made_selectable() {
+        let preset = FamiliarSettings::default().sprite_scale;
+        let current = f64::from_bits(preset.to_bits() + 1);
+        let catalog = entries(context(Some(FamiliarSettings {
+            sprite_scale: current,
+            ..Default::default()
+        })));
+        assert_actionable(&catalog);
+        let fields = submenu(&catalog, "Settings").unwrap();
+        let expected = format!("{} — Custom ({current})", crate::menu::SETTINGS[0].1);
+        let values = submenu(fields, &expected).expect("exact custom label missing");
+        assert_eq!(values.len(), crate::menu::SETTINGS[0].2.len());
+        for entry in values {
+            assert!(matches!(entry, Entry::Item {
+                action: Some(Action::Settings(patch)), checked: false, ..
+            } if patch.sprite_scale != Some(current)));
         }
     }
 

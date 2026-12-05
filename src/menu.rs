@@ -818,8 +818,8 @@ pub(crate) const SETTINGS: [SettingDefinition; 3] = [
         "sprite_scale",
         "Sprite size",
         [
-            ("Small", 0.25),
-            ("Default", 0.5),
+            ("Small", 0.5),
+            ("Default", crate::protocol::DEFAULT_SPRITE_SCALE),
             ("Large", 1.0),
             ("XL", 2.0),
         ],
@@ -1244,7 +1244,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["settings", "back"]
         );
-        assert!(picker.shown[2].0[0].label.contains("Default (0.5)"));
+        assert!(picker.shown[2].0[0].label.contains("Small (0.5)"));
         assert!(picker.shown[2].0[1].label.contains("Mixed"));
         assert!(
             picker.shown[3]
@@ -1346,6 +1346,7 @@ mod tests {
         });
         let mut picker = Script::new(vec![Pick::Cancel]);
         settings(&mut backend, &mut picker, &choices[..1]).unwrap();
+        assert!(picker.shown[0].0[0].label.contains("Default (0.7)"));
         assert!(picker.shown[0].0[1].label.contains("Unknown (13)"));
     }
 

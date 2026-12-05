@@ -1861,10 +1861,12 @@ mod tests {
             .unwrap();
         assert!(store.presentations(now).is_empty());
         let ids = store.open(&[open_request("a")]).unwrap();
+        assert_eq!(store.presentations(now)[0].settings.sprite_scale, 0.7);
         store
             .settings(
                 &ids,
                 SettingsPatch {
+                    sprite_scale: Some(0.25),
                     font_size: Some(24.0),
                     ..Default::default()
                 },
@@ -1897,6 +1899,21 @@ mod tests {
         restarted.open(&[open_request("a")]).unwrap();
         let view = restarted.presentations(now).remove(0);
         assert_eq!(view.settings.font_size, 24.0);
+        assert_eq!(view.settings.sprite_scale, 0.25);
+        restarted
+            .register(id("b"), vec![a(1, ActivityState::Working)], now)
+            .unwrap();
+        let fresh = restarted.open(&[open_request("b")]).unwrap();
+        assert_eq!(
+            restarted
+                .presentations(now)
+                .iter()
+                .find(|view| view.id == fresh[0])
+                .unwrap()
+                .settings
+                .sprite_scale,
+            0.7
+        );
         let preference = view.preference.unwrap();
         assert_eq!(preference.placement, Some(placement));
         assert!(!preference.writable);
